@@ -8,6 +8,7 @@ mod http_fixture_regression;
 mod identity;
 mod kind_layout;
 mod lifecycle;
+mod lock_grace;
 mod manual_fixture;
 mod metadata;
 mod snapshot;
