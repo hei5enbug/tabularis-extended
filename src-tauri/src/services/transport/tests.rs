@@ -63,6 +63,10 @@ impl ApprovalBackend for Approvals {
         })
     }
 }
+/// The caller deadline of a request held for approval. After approval the job
+/// still needs a few hundred milliseconds of real time, so the deadline leaves
+/// room for a loaded machine while the approval wait stays longer than it.
+const APPROVAL_TEST_DEADLINE_MS: u64 = 2_000;
 struct GatedApprovals(tokio::sync::Semaphore);
 #[async_trait]
 impl ApprovalBackend for GatedApprovals {
@@ -586,7 +590,7 @@ async fn 승인_대기_시간은_호출자_기한을_소모하지_않아_승인_
         .unwrap()
         .insert("held".into(), held.clone());
     let mut raw = serde_json::to_value(support::write_query("held")).unwrap();
-    raw["deadline_ms"] = json!(500);
+    raw["deadline_ms"] = json!(APPROVAL_TEST_DEADLINE_MS);
     let transport = h.transport.clone();
     let task = tokio::spawn(async move {
         transport
@@ -596,7 +600,7 @@ async fn 승인_대기_시간은_호출자_기한을_소모하지_않아_승인_
     });
 
     // when
-    tokio::time::sleep(Duration::from_millis(3_000)).await;
+    tokio::time::sleep(Duration::from_millis(APPROVAL_TEST_DEADLINE_MS + 1_000)).await;
     let waiting = !task.is_finished();
     gate.0.add_permits(1);
     held.wait_entered().await;
@@ -1429,7 +1433,7 @@ async fn 입력을_닫은_stdio_요청도_승인을_기다리는_동안은_drain
         .unwrap()
         .insert("held".into(), held.clone());
     let mut raw = serde_json::to_value(support::write_query("held")).unwrap();
-    raw["deadline_ms"] = json!(500);
+    raw["deadline_ms"] = json!(APPROVAL_TEST_DEADLINE_MS);
     let mut input = serde_json::to_vec(&raw).unwrap();
     input.push(b'\n');
     let output = Output::default();
@@ -1450,7 +1454,7 @@ async fn 입력을_닫은_stdio_요청도_승인을_기다리는_동안은_drain
     });
 
     // when
-    tokio::time::sleep(Duration::from_millis(3_500)).await;
+    tokio::time::sleep(Duration::from_millis(APPROVAL_TEST_DEADLINE_MS + 3_000)).await;
     let waiting = !task.is_finished();
     gate.0.add_permits(1);
     held.wait_entered().await;

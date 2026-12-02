@@ -177,6 +177,15 @@ fn snapshot(
     limits: crate::services::contracts::Limits,
     warnings: Vec<String>,
 ) -> String {
+    snapshot_with_columns(h, spatial::columns(), rows, limits, warnings)
+}
+fn snapshot_with_columns(
+    h: &Harness,
+    columns: Vec<Value>,
+    rows: Vec<Value>,
+    limits: crate::services::contracts::Limits,
+    warnings: Vec<String>,
+) -> String {
     let binding = support::binding();
     h.spatial
         .base
@@ -187,7 +196,7 @@ fn snapshot(
             ResultSnapshot {
                 sets: vec![ResultSet {
                     kind: ResultKind::Tabular,
-                    columns: spatial::columns(),
+                    columns,
                     rows,
                 }],
                 revision: binding.result_revision,
@@ -865,10 +874,22 @@ async fn finish직전_지도세대변경은_오래된_레이어_export를_거부
 async fn 명시_export는_원본32mib이하_snapshot을_전체32mib이상_geojson으로_스트리밍한다() {
     // given
     let h = Harness::new();
+    // Long column names make each exported feature far larger than its source
+    // row, so a small snapshot still streams more than 32 MiB of GeoJSON
+    // without hashing and re-validating a 32 MiB snapshot on every page.
+    let mut columns =
+        vec![json!({"name":"geom","column_index":0,"native_type":"geometry","srid":4326})];
+    columns.extend((1..=20).map(|index| {
+        json!({"name":format!("{index:02}{}", "c".repeat(198)),"column_index":index,"native_type":"text"})
+    }));
     let rows = (0..7800)
-        .map(|_| json!([spatial::value(), "x".repeat(4100)]))
+        .map(|_| {
+            let mut row = vec![spatial::value()];
+            row.extend((1..columns.len()).map(|_| json!("x")));
+            Value::Array(row)
+        })
         .collect();
-    let id = snapshot(&h, rows, Default::default(), vec![]);
+    let id = snapshot_with_columns(&h, columns, rows, Default::default(), vec![]);
     let input = export(support::query_source(&id), Some(64 * 1024 * 1024));
     // when
     let actual = h.call(&input).await;

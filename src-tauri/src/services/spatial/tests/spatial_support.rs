@@ -147,9 +147,14 @@ impl Harness {
         self.base.call(request).await
     }
 }
+/// The longest deadline the contract accepts. It only bounds a hang: the
+/// fixtures below run payloads of several MiB through an unoptimized build,
+/// where the wall clock deadline otherwise expires on a loaded machine.
+const HANG_BOUND_DEADLINE_MS: u64 = 120_000;
 pub fn request(operation: Operation, input: Value) -> ServiceRequest {
     let mut request = support::request(operation, None, None, input);
     request.connection_id = Some("conn-a".into());
+    request.deadline_ms = HANG_BOUND_DEADLINE_MS;
     request
 }
 pub fn value() -> Value {

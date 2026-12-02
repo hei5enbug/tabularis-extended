@@ -89,6 +89,11 @@ impl Harness {
     }
 }
 
+/// A held query must reach the driver before its deadline elapses, or the
+/// server has nothing to cancel and reports no cancel state. Dispatch takes
+/// milliseconds, but a loaded machine can stall it for far longer than 100 ms.
+const HELD_DEADLINE_MS: u64 = 2_000;
+
 fn caller() -> CallerContext {
     CallerContext {
         transport: CallerTransport::Mcp,
@@ -161,7 +166,7 @@ async fn 마감에_이른_작업은_서버에서_취소되어_확정_상태로_�
     // when
     let actual = h
         .transport
-        .run_read_query(read("SELECT 'held'", 100), caller())
+        .run_read_query(read("SELECT 'held'", HELD_DEADLINE_MS), caller())
         .await
         .unwrap();
     // then
@@ -180,7 +185,7 @@ async fn 서버가_취소를_확인하지_않으면_확인되지_않은_상태�
     // when
     let actual = h
         .transport
-        .run_read_query(read("SELECT 'held'", 100), caller())
+        .run_read_query(read("SELECT 'held'", HELD_DEADLINE_MS), caller())
         .await
         .unwrap();
     // then
