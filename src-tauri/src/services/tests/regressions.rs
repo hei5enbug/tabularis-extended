@@ -1232,6 +1232,26 @@ fn 결과의_32_mib_상한은_행을_절단하고_원인을_보존한다() {
     assert!(actual.sets[0].rows.len() < 10);
 }
 
+#[test]
+fn 결과가_32_mib_상한보다_조금_작으면_행을_자르지_않는다() {
+    // given
+    let directory = TestDirectory::new();
+    let store = ResultStore::new(directory.0.clone()).unwrap();
+    let row_bytes = 1024 * 1024;
+    let row_count = super::super::results::MAX_RESULT_BYTES / row_bytes - 1;
+    let rows = (0..row_count)
+        .map(|_| json!(["a".repeat(row_bytes)]))
+        .collect();
+    let source = snapshot(rows);
+
+    // when
+    let actual = insert_bounded(&store, source);
+
+    // then
+    assert!(!actual.limits.truncated);
+    assert_eq!(actual.sets[0].rows.len(), row_count);
+}
+
 fn insert_bounded(
     store: &ResultStore,
     source: super::super::results::ResultSnapshot,

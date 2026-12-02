@@ -827,8 +827,9 @@ mod allocate_local_port_tests {
         // given
         let holder = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = holder.local_addr().unwrap().port();
+        assert!(TcpListener::bind(("127.0.0.1", port)).is_err());
         let release = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(500));
             drop(holder);
         });
 
