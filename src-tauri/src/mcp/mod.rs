@@ -1383,11 +1383,23 @@ async fn tool_run_query(
             .mcp_preflight_explain
             .unwrap_or(DEFAULT_MCP_PREFLIGHT_EXPLAIN);
 
-        // Pre-flight EXPLAIN — best effort, never blocks.
+        // Pre-flight EXPLAIN — best effort, never blocks. It runs before the
+        // user decides, so only a single explainable statement may reach the
+        // driver: anything else could execute through the EXPLAIN prefix.
         let (explain_plan, explain_error) = if want_explain {
-            let outcome =
-                preflight::preflight_explain(&conn.params.driver, &db_params, query, schema).await;
-            (outcome.plan, outcome.error)
+            match preflight::preflight_skip_reason(kind, query, &capabilities) {
+                Some(reason) => (None, Some(reason)),
+                None => {
+                    let outcome = preflight::preflight_explain(
+                        &conn.params.driver,
+                        &db_params,
+                        query,
+                        schema,
+                    )
+                    .await;
+                    (outcome.plan, outcome.error)
+                }
+            }
         } else {
             (None, None)
         };

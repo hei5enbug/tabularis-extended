@@ -357,6 +357,8 @@ fn 어느_방언도_쓰기와_ddl을_읽기로_증명하지_않는다() {
         "SELECT nextval('s')",
         "WITH c AS (DELETE FROM t RETURNING *) SELECT * FROM c",
         "EXPLAIN ANALYZE DELETE FROM t",
+        "EXPLAIN ANALYSE DELETE FROM t",
+        "EXPLAIN (ANALYSE) DELETE FROM t",
         "BEGIN; DROP TABLE t; COMMIT",
     ];
     let dialects = [

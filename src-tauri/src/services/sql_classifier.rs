@@ -1112,9 +1112,9 @@ fn classify_explain(explain_upper: &str) -> &'static str {
     let after = explain_upper["EXPLAIN".len()..].trim_start();
     let (options, wrapped) = split_explain_options(after);
 
-    // Only ANALYZE causes execution; every other option (VERBOSE, BUFFERS,
+    // Only ANALYZE (or its PostgreSQL spelling ANALYSE) causes execution; every other option (VERBOSE, BUFFERS,
     // FORMAT …, SQLite's QUERY PLAN, MySQL's FORMAT=JSON) is plan-only.
-    if !contains_keyword(options, "ANALYZE") {
+    if !contains_keyword(options, "ANALYZE") && !contains_keyword(options, "ANALYSE") {
         return "select";
     }
     classify_wrapped_statement(wrapped)
