@@ -160,6 +160,16 @@ fn 기존kind생략UIplugin과지원protocol1driver는그대로읽는다() {
 }
 
 #[test]
+fn cloud종류plugin은driver와같은경로로읽는다() {
+    // Given
+    let manifest = json!({"name":"cloud-provider","kind":"cloud","executable":"driver"});
+    // When
+    let kind = parse_manifest(manifest.to_string().as_bytes()).map(|(kind, _)| kind);
+    // Then
+    assert_eq!(kind, Ok(PackageKind::Driver));
+}
+
+#[test]
 fn 일반drivermanifest조회도지원하지않는서비스protocol을거부한다() {
     // Given
     let root = tempfile::tempdir().unwrap();

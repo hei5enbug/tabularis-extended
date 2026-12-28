@@ -40,7 +40,7 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<(PackageKind, Value), String> {
     let object = value.as_object().ok_or(super::package_kind::KIND_ERROR)?;
     let kind = match object.get("kind") {
         None => PackageKind::Driver,
-        Some(Value::String(kind)) if kind == "driver" => PackageKind::Driver,
+        Some(Value::String(kind)) if kind == "driver" || kind == "cloud" => PackageKind::Driver,
         Some(Value::String(kind)) if kind == "extension" => PackageKind::Extension,
         _ => return Err(super::package_kind::KIND_ERROR.into()),
     };
