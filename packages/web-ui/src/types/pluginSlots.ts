@@ -1,4 +1,5 @@
 import type {ComponentType} from 'react';
+import type {DecorationSlotName} from './pluginDecorations';
 
 /**
  * All built-in slot locations where plugins can inject UI.
@@ -15,9 +16,12 @@ export type SlotName =
     | 'connections.actions'
     | 'explorer.services'
     | 'explorer.connection.actions'
+    | 'explorer.view.context-menu.items'
+    | 'explorer.table.context-menu.items'
     | 'editor.workspace.content'
     | 'settings.plugin.actions'
     | 'settings.plugin.before_settings'
+    | 'connection-modal.actions'
     | 'connection-modal.setup'
     | 'connection-modal.connection_content'
     | 'connection-modal.extra_fields';
@@ -38,9 +42,12 @@ export const VALID_SLOTS: ReadonlySet<string> = new Set<SlotName>([
     'connections.actions',
     'explorer.services',
     'explorer.connection.actions',
+    'explorer.view.context-menu.items',
+    'explorer.table.context-menu.items',
     'editor.workspace.content',
     'settings.plugin.actions',
     'settings.plugin.before_settings',
+    'connection-modal.actions',
     'connection-modal.setup',
     'connection-modal.connection_content',
     'connection-modal.extra_fields',
@@ -116,7 +123,7 @@ export interface SlotContribution {
  */
 export interface UIExtensionDeclaration {
     /** Target slot name */
-    slot: SlotName;
+    slot: SlotName | DecorationSlotName;
     /** Module path relative to the plugin package (e.g. "./ui/MyComponent.tsx") */
     module: string;
     /** Ordering weight */
@@ -126,6 +133,17 @@ export interface UIExtensionDeclaration {
     /** @tabularis/plugin-api version used to build the bundle */
     api_version?: string;
 }
+
+type ExplorerMenuContext<T extends 'view' | 'table'> = {
+    connectionId: string;
+    driver: string;
+    schema: string | null;
+    database: string | null;
+    objectName: string;
+    objectType: T;
+    /** Dismiss the menu when the action is complete. */
+    onClose: () => void;
+};
 
 /**
  * Required context keys the host must pass for each slot, mirroring
@@ -137,6 +155,11 @@ export interface UIExtensionDeclaration {
  * `SlotAnchor` uses these requirements for the slots listed here.
  */
 export type HostSlotContextRequirements = {
+    'connection-modal.actions': {
+        driver: string;
+        connectionName: string;
+        onConnectionCreated: () => void | Promise<void>;
+    };
     'connection-modal.setup': {
         driver: string;
         connectionId: string | null;
@@ -159,7 +182,8 @@ export type HostSlotContextRequirements = {
         driver: string | null;
         schema: string | null;
     };
-
+    'explorer.view.context-menu.items': ExplorerMenuContext<'view'>;
+    'explorer.table.context-menu.items': ExplorerMenuContext<'table'>;
     'explorer.services': {
         connectionId: string | null;
         connectionName: string | null;

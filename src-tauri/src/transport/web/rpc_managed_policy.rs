@@ -1,3 +1,4 @@
+use super::host_commands::TeamShareRpcCommand;
 use super::{ConnectionFilesRpcCommand, ConnectionRpcCommand, RpcCommand, TunnelRpcCommand};
 use crate::application::{ConnectionAction, ManagedConnectionPolicy, PolicyDenial};
 
@@ -31,6 +32,13 @@ pub(super) fn access(command: RpcCommand) -> ManagedAccess {
         RpcCommand::Connection(command) => connection_access(command),
         RpcCommand::ConnectionFiles(command) => connection_files_access(command),
         RpcCommand::Tunnel(command) => tunnel_access(command),
+        // A temporary write grant overrides the saved read-only policy. Managed
+        // mode allows that only for a caller who may update the connection.
+        RpcCommand::WriteUnlock(_) => ManagedAccess::Action(ConnectionAction::Update),
+        // Joining, syncing or leaving the team share rewrites saved
+        // connections and their credentials; reading its status does not.
+        RpcCommand::TeamShare(TeamShareRpcCommand::GetStatus) => Unrestricted,
+        RpcCommand::TeamShare(_) => ManagedAccess::Action(ConnectionAction::Update),
         RpcCommand::IsDebugMode
         | RpcCommand::GetConnections
         | RpcCommand::CancelQuery
@@ -75,7 +83,8 @@ fn connection_access(command: ConnectionRpcCommand) -> ManagedAccess {
         | ConnectionRpcCommand::RegisterActiveConnection
         | ConnectionRpcCommand::DisconnectConnection
         // Takes only a saved connection's id, so it cannot probe a new target.
-        | ConnectionRpcCommand::OpenSavedConnection => Unrestricted,
+        | ConnectionRpcCommand::OpenSavedConnection
+        | ConnectionRpcCommand::RespondIamMfaPrompt => Unrestricted,
         ConnectionRpcCommand::SaveConnection => Action(A::Create),
         ConnectionRpcCommand::UpdateConnection => Action(A::Update),
         ConnectionRpcCommand::DeleteConnection => Action(A::Delete),
@@ -149,6 +158,7 @@ fn tunnel_access(command: TunnelRpcCommand) -> ManagedAccess {
             Action(A::Delete)
         }
         TunnelRpcCommand::TestSshConnection
+        | TunnelRpcCommand::ListDockerContainers
         | TunnelRpcCommand::TestK8sConnection
         | TunnelRpcCommand::TestSsmConnection
         | TunnelRpcCommand::GetK8sContexts

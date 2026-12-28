@@ -6,6 +6,31 @@ mod tests {
     };
 
     #[test]
+    fn transaction_mode_is_optional_and_stays_with_the_host() {
+        let legacy: ConnectionParams =
+            serde_json::from_value(serde_json::json!({"driver": "postgres", "database": "app"}))
+                .unwrap();
+        assert_eq!(legacy.transaction_mode, None);
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("transaction_mode")
+            .is_none());
+
+        let mut manual: ConnectionParams = serde_json::from_value(serde_json::json!({
+            "driver": "postgres",
+            "database": "app",
+            "transaction_mode": "manual",
+        }))
+        .unwrap();
+        assert_eq!(
+            manual.transaction_mode,
+            Some(crate::models::TransactionMode::Manual)
+        );
+        manual.strip_host_policy_for_plugin();
+        assert_eq!(manual.transaction_mode, None, "plugins never see it");
+    }
+
+    #[test]
     fn single_to_multi_returns_previous_name() {
         let previous = DatabaseSelection::Single("app".into());
         let new = DatabaseSelection::Multiple(vec!["app".into(), "logs".into()]);
@@ -168,8 +193,7 @@ mod tests {
         };
 
         let json = serde_json::to_string(&params).expect("serialize params");
-        let restored: ConnectionParams =
-            serde_json::from_str(&json).expect("deserialize params");
+        let restored: ConnectionParams = serde_json::from_str(&json).expect("deserialize params");
         assert_eq!(restored.default_database.as_deref(), Some("app/main"));
         assert_eq!(restored.database, DatabaseSelection::Single(String::new()));
 
@@ -377,6 +401,7 @@ mod tests {
                     environment: None,
                     managed: false,
                     revision: crate::models::INITIAL_REVISION,
+                    managed_by: None,
                 },
                 SavedConnection {
                     id: "conn-b".to_string(),
@@ -391,6 +416,7 @@ mod tests {
                     environment: None,
                     managed: false,
                     revision: crate::models::INITIAL_REVISION,
+                    managed_by: None,
                 },
             ],
             ..Default::default()
@@ -443,6 +469,7 @@ mod tests {
                 environment: None,
                 managed: false,
                 revision: crate::models::INITIAL_REVISION,
+                managed_by: None,
             }],
             ssh_connections: vec![],
             k8s_connections: vec![],

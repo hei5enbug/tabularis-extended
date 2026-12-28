@@ -125,6 +125,8 @@ impl QueryHistory {
                 error,
                 client_hint: Some("service".into()),
                 approval_id: None,
+                preview_sql: None,
+                preview_stale: None,
             },
             job_id: meta.job_id.clone(),
             phase,

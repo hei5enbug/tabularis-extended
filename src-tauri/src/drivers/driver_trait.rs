@@ -9,8 +9,38 @@ use std::str::FromStr;
 use crate::models::{
     AiSchemaContext, BatchStatementResult, ColumnDefinition, ConnectionParams, DataTypeInfo,
     DbUserInfo, ExplainQueryOutput, ForeignKey, Index, QueryResult, RoutineCallArg, RoutineInfo,
-    RoutineParameter, TableColumn, TableInfo, TableSchema, TriggerInfo, ViewInfo,
+    RoutineParameter, ServerSession, ServerSessionWaitsResult, TableColumn, TableInfo, TableSchema,
+    TriggerInfo, ViewInfo,
 };
+
+/// One column of a [`CopyRows`] page: its name and the driver's own type name
+/// (`int8`, `timestamptz`), which the host maps to a conversion.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct CopyColumn {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub type_name: String,
+}
+
+/// A page of a lossless `read_rows` response.
+#[derive(Clone, Debug, Deserialize)]
+pub struct CopyRows {
+    #[serde(default)]
+    pub columns: Vec<CopyColumn>,
+    #[serde(default)]
+    pub rows: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+/// Result of one `insert_records` batch.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct CopyInsertOutcome {
+    #[serde(default)]
+    pub affected_rows: u64,
+    #[serde(default)]
+    pub skipped: u64,
+}
 
 /// Plugin-declared native whole-file backup. The host echoes `format` and
 /// takes the file extension and UI labels from the plugin.
@@ -209,6 +239,10 @@ impl DriverServiceCapabilities {
     }
 }
 
+/// Progress callback invoked after each batch completes inside `execute_transactional_batch`
+/// with `(completed_batches, total_batches)`.
+pub type TransactionalProgressFn = dyn Fn(usize, usize) + Send + Sync;
+
 /// SQL dialect declaration used by the frontend statement splitter
 /// (`packages/web-ui/src/utils/sqlSplitter/`) to pick per-dialect tokenizer rules:
 /// string-literal quoting, identifier quoting (backticks vs brackets),
@@ -226,6 +260,30 @@ pub enum SqlDialect {
     Oracle,
     Generic,
 }
+
+/// The long-lived caller a run belongs to (an editor tab), and how its
+/// statements commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuerySession<'a> {
+    pub id: &'a str,
+    /// Run in the session's transaction instead of committing each
+    /// statement, starting one if none is open. Only sent to a driver that
+    /// declares [`DriverCapabilities::manual_commit`].
+    pub manual_commit: bool,
+}
+
+impl<'a> QuerySession<'a> {
+    /// A session whose statements commit as today: a transaction stays open
+    /// only when the statements open one themselves.
+    pub fn auto_commit(id: &'a str) -> Self {
+        Self {
+            id,
+            manual_commit: false,
+        }
+    }
+}
+
+pub const MANUAL_COMMIT_UNSUPPORTED: &str = "This driver does not support manual commit";
 
 /// A labeled connection URI preset displayed in the connection modal.
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -357,6 +415,16 @@ pub struct DriverCapabilities {
     /// this; plugins opt in via their manifest. Defaults to `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub query_timeout: bool,
+    /// Returns `0` from `update_record` when `expected_values` do not match on
+    /// the server (optimistic concurrency control). Built-in SQLite, PostgreSQL
+    /// and MySQL set this; plugins that honour `expected_values` in
+    /// `update_record` can opt in. Defaults to `false`.
+    #[serde(
+        default,
+        alias = "optimisticConcurrency",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub optimistic_concurrency: bool,
     // DDL capabilities
     /// Supports ALTER TABLE MODIFY/ALTER COLUMN on existing tables.
     #[serde(default)]
@@ -381,6 +449,22 @@ pub struct DriverCapabilities {
     /// Plugins opt in via their manifest. Defaults to `false`.
     #[serde(default, alias = "userManagement")]
     pub user_management: bool,
+    #[serde(default, alias = "serverSessions")]
+    pub server_sessions: bool,
+    /// Supports cancelling a running query on another session without
+    /// terminating the session itself (`cancel_server_session`). Defaults to
+    /// `true` via serde when `server_sessions` is enabled so existing plugins
+    /// stay backward-compatible; drivers that only support full session
+    /// termination (for example, SQL Server `KILL`) can set this to `false` so
+    /// the UI hides query-only cancellation while keeping termination
+    /// available. Note: `#[derive(Default)]` sets this field to `false` in
+    /// Rust struct literals, so built-in drivers enabling `server_sessions`
+    /// should set `server_session_cancel` explicitly.
+    #[serde(default = "default_true", alias = "serverSessionCancel")]
+    pub server_session_cancel: bool,
+    /// Supports reporting lock-wait blocking relationships between server sessions.
+    #[serde(default, alias = "serverSessionBlockingChains")]
+    pub server_session_blocking_chains: bool,
     /// Supports managing stored routines (run with parameters, create from
     /// template, edit definition, drop). Requires `routines` to be useful;
     /// plugins opt in via their manifest. Defaults to `false`.
@@ -416,6 +500,38 @@ pub struct DriverCapabilities {
     /// this allows users to switch a writable connection into read-only mode.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only_queries: bool,
+    /// Supports the editor's Manual commit mode. A driver that declares it
+    /// promises that, in a session run with [`QuerySession::manual_commit`]:
+    ///
+    /// - every statement runs in one transaction on the session's own
+    ///   connection, from its first statement until the transaction ends,
+    ///   so an `UPDATE` and a later `SELECT` see the same uncommitted data;
+    /// - [`DatabaseDriver::rollback_session`] undoes everything since the
+    ///   transaction started and [`DatabaseDriver::commit_session`] makes it
+    ///   permanent;
+    /// - the reported `in_transaction` is the real state after every run, and
+    ///   [`DatabaseDriver::session_in_transaction`] answers. A transaction
+    ///   that ended any other way (a typed `COMMIT`, an implicit commit, an
+    ///   error after which the driver rolled it back, a lost connection)
+    ///   reads `false`. A failed transaction block the session still holds
+    ///   (PostgreSQL after an error, until `ROLLBACK`) reads `true`: it still
+    ///   has to be ended.
+    ///
+    /// Without it the editor stays in auto-commit and the host refuses
+    /// Manual commit runs. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub manual_commit: bool,
+    /// Implements the lossless `read_rows`, `insert_records` and
+    /// `release_session` RPCs, so the host can copy a table row by row to or
+    /// from this driver. Only meaningful with `sql_dialect: "postgres"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub table_copy: bool,
+    /// Guarantees single-connection atomic transactional batch execution via
+    /// `execute_transactional_batch`. Built-in SQLite and MySQL support this
+    /// natively; plugins must opt in only when single-connection transaction
+    /// and rollback semantics are guaranteed. Defaults to `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub transactional_batch: bool,
     /// Offers "Export table to SQL" on table nodes (#709). `None` (the
     /// manifest omits it) means enabled; non-SQL plugins set `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -548,13 +664,8 @@ pub struct DeprecationInfo {
 /// (see the design doc's "Measuring adoption" section).
 pub fn deprecation_for_builtin(builtin_id: &str) -> Option<DeprecationInfo> {
     match builtin_id {
-        "postgres" => Some(DeprecationInfo {
-            replacement_id: Some("postgresql".to_string()),
-            removal_date: Some("2026-10-05".to_string()),
-            removal_version: None,
-        }),
-        // mysql and sqlite are expected to follow the same path later; not
-        // deprecated yet, so they return `None` and get no badge.
+        // mysql and sqlite are expected to follow the same deprecation path
+        // later; not deprecated yet, so they return `None` and get no badge.
         _ => None,
     }
 }
@@ -970,6 +1081,7 @@ pub trait DatabaseDriver: Send + Sync {
     /// The default covers the common shape (`CALL proc(...)` /
     /// `SELECT fn(...)`); dialects with richer conventions (MySQL `OUT`
     /// session variables, PostgreSQL set-returning functions) override it.
+    /// `identity_args` identifies the selected overload when the driver provided one.
     async fn build_routine_call_sql(
         &self,
         _params: &ConnectionParams,
@@ -977,6 +1089,7 @@ pub trait DatabaseDriver: Send + Sync {
         routine_type: &str,
         args: &[RoutineCallArg],
         schema: Option<&str>,
+        _identity_args: Option<&str>,
     ) -> Result<String, String> {
         Ok(crate::drivers::common::generic_routine_call_sql(
             routine_name,
@@ -1110,7 +1223,7 @@ pub trait DatabaseDriver: Send + Sync {
         limit: Option<u32>,
         page: u32,
         schema: Option<&str>,
-        _session_id: Option<&str>,
+        _session: Option<QuerySession<'_>>,
     ) -> Result<(QueryResult, bool), String> {
         let result = self
             .execute_query(params, query, limit, page, schema)
@@ -1162,7 +1275,7 @@ pub trait DatabaseDriver: Send + Sync {
 
     /// `execute_batch` with the caller's connection carried across calls.
     ///
-    /// `session_id` identifies a long-lived caller — an editor tab. When a
+    /// `session` identifies a long-lived caller — an editor tab. When a
     /// batch leaves an explicit transaction open, a driver that implements
     /// this keeps the physical connection reserved for that session instead
     /// of returning it to the pool, so the next batch from the same tab
@@ -1183,7 +1296,7 @@ pub trait DatabaseDriver: Send + Sync {
         limit: Option<u32>,
         page: u32,
         schema: Option<&str>,
-        _session_id: Option<&str>,
+        _session: Option<QuerySession<'_>>,
         on_progress: Option<&BatchProgressFn>,
     ) -> Result<(Vec<BatchStatementResult>, bool), String> {
         let results = self
@@ -1192,11 +1305,170 @@ pub trait DatabaseDriver: Send + Sync {
         Ok((results, false))
     }
 
+    /// Executes `queries` inside a single atomic transaction on one physical
+    /// connection (`BEGIN`/`COMMIT`/`ROLLBACK`), stopping on statement error or
+    /// cooperative `cancel` signal and returning any rollback error explicitly.
+    async fn execute_transactional_batch(
+        &self,
+        _params: &ConnectionParams,
+        _queries: &[String],
+        _schema: Option<&str>,
+        _cancel: &crate::commands::TransactionalCancelSignal,
+        _on_progress: Option<&TransactionalProgressFn>,
+    ) -> Result<crate::models::TransactionalBatchResult, String> {
+        Err(
+            "This driver does not guarantee single-connection transactional batch execution"
+                .to_string(),
+        )
+    }
+
     /// Roll back and release any connection pinned to `session_id`.
     ///
     /// Called when the owning tab closes. Drivers that do not pin
     /// connections have nothing to do.
     async fn release_session(&self, _session_id: &str) {}
+
+    /// Commit the transaction `session_id` holds and release its connection,
+    /// for the editor's Commit button. A session with no open transaction has
+    /// nothing to commit and succeeds. Required with
+    /// [`DriverCapabilities::manual_commit`].
+    ///
+    /// After an error the caller asks [`Self::session_in_transaction`]: a
+    /// failed commit may have ended the transaction (PostgreSQL rolls it back)
+    /// or left it open.
+    async fn commit_session(&self, _session_id: &str) -> Result<(), String> {
+        Err(MANUAL_COMMIT_UNSUPPORTED.to_string())
+    }
+
+    /// Roll back the transaction `session_id` holds and release its
+    /// connection, for the editor's Rollback button. Unlike
+    /// [`Self::release_session`] a failure is reported. Required with
+    /// [`DriverCapabilities::manual_commit`].
+    async fn rollback_session(&self, _session_id: &str) -> Result<(), String> {
+        Err(MANUAL_COMMIT_UNSUPPORTED.to_string())
+    }
+
+    /// Rolls back and releases `session_id` without borrowing the driver.
+    ///
+    /// [`Self::execute_in_transaction`] spawns it when its future is dropped
+    /// (a cancelled import) before the session was released. Drivers that do
+    /// not pin connections have nothing to do.
+    fn abandoned_transaction_cleanup(
+        &self,
+        _params: &ConnectionParams,
+        _schema: Option<&str>,
+        _session_id: &str,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        None
+    }
+
+    /// Runs `queries` in one transaction: either all of them apply, or none
+    /// does and the first failure is returned. Returns one result per query.
+    ///
+    /// The default opens the transaction under a session of its own, runs
+    /// each query there with [`Self::execute_query_in_session`] and ends it
+    /// with `COMMIT` or `ROLLBACK`, so it needs a driver that keeps a
+    /// session's connection while its transaction is open. A driver that does
+    /// not is refused after the `BEGIN`, before any of `queries` runs. A query
+    /// after which the session reports no open transaction stops the run with
+    /// an error. Queries go one by one, not through
+    /// [`Self::execute_batch_in_session`], whose fallback for plugins without
+    /// `execute_query_batch` runs them outside the session. Drivers that run a
+    /// whole batch on one connection override this to stop at the first failure.
+    async fn execute_in_transaction(
+        &self,
+        params: &ConnectionParams,
+        queries: &[String],
+        schema: Option<&str>,
+    ) -> Result<Vec<QueryResult>, String> {
+        let session = format!("transaction-{}", uuid::Uuid::new_v4());
+        let begin = match self.manifest().capabilities.sql_dialect {
+            Some(SqlDialect::Mssql) => "BEGIN TRANSACTION",
+            _ => "BEGIN",
+        };
+        let mut cleanup = SpawnOnDrop(self.abandoned_transaction_cleanup(params, schema, &session));
+        // `BEGIN` opens the transaction: the session runs in auto-commit.
+        let import_session = QuerySession {
+            id: &session,
+            manual_commit: false,
+        };
+        let outcome = async {
+            let (_, in_transaction) = self
+                .execute_query_in_session(params, begin, None, 1, schema, Some(import_session))
+                .await?;
+            if !in_transaction {
+                return Err(format!(
+                    "{} keeps no transaction open across statements",
+                    self.manifest().name
+                ));
+            }
+            let mut applied = Vec::with_capacity(queries.len());
+            for query in queries {
+                let error = match self
+                    .execute_query_in_session(params, query, None, 1, schema, Some(import_session))
+                    .await
+                {
+                    Ok((result, true)) => {
+                        applied.push(result);
+                        continue;
+                    }
+                    Ok((_, false)) => format!(
+                        "{} ended the transaction during an import statement; \
+                         statements before it may have been committed",
+                        self.manifest().name
+                    ),
+                    Err(error) => error,
+                };
+                let _ = self
+                    .execute_query_in_session(
+                        params,
+                        "ROLLBACK",
+                        None,
+                        1,
+                        schema,
+                        Some(import_session),
+                    )
+                    .await;
+                return Err(error);
+            }
+            self.execute_query_in_session(params, "COMMIT", None, 1, schema, Some(import_session))
+                .await?;
+            Ok(applied)
+        }
+        .await;
+        self.release_session(&session).await;
+        cleanup.0 = None;
+        outcome
+    }
+
+    /// Lossless page of a `SELECT`, for table-to-table copy. Only called when
+    /// `capabilities.table_copy` is set. `session_id` pins one snapshot (and
+    /// one cursor) across pages; the caller releases it with
+    /// [`Self::release_session`] on every exit path.
+    async fn read_rows(
+        &self,
+        _params: &ConnectionParams,
+        _query: &str,
+        _limit: u32,
+        _page: u32,
+        _schema: Option<&str>,
+        _session_id: &str,
+    ) -> Result<CopyRows, String> {
+        Err("This driver does not support table copy".to_string())
+    }
+
+    /// Writes one batch of typed rows into `table` in a single transaction.
+    /// Only called when `capabilities.table_copy` is set.
+    async fn insert_records(
+        &self,
+        _params: &ConnectionParams,
+        _table: &str,
+        _schema: Option<&str>,
+        _rows: Vec<serde_json::Map<String, serde_json::Value>>,
+        _skip_conflicts: bool,
+    ) -> Result<CopyInsertOutcome, String> {
+        Err("This driver does not support table copy".to_string())
+    }
 
     /// Whether `session_id` is still inside a transaction, asked after a
     /// failed or cancelled run, which returns no flag. A driver that pins only
@@ -1241,6 +1513,48 @@ pub trait DatabaseDriver: Send + Sync {
         schema: Option<&str>,
         max_blob_size: u64,
     ) -> Result<u64, String>;
+
+    /// Updates `col_name` to `new_val` only when every column in `expected_values`
+    /// still matches its loaded value on the server (optimistic concurrency control).
+    ///
+    /// Built-in SQL drivers (`sqlite`, `postgres`, `mysql`) fold `expected_values`
+    /// atomically into the SQL `WHERE` clause and return `Ok(0)` if the row was
+    /// modified concurrently or deleted.
+    ///
+    /// **Non-comparable column fallback:** Types that cannot be reliably compared
+    /// with `=` (binary/BLOB, JSON/JSONB, hstore, geometric, composite structured,
+    /// and floating-point REAL/FLOAT/DOUBLE columns) must be omitted from
+    /// `expected_values` so updates fall back safely to PK-only matching without
+    /// spurious equality failures or SQL type errors.
+    ///
+    /// **Plugin drivers:** Third-party plugin drivers only implement the base
+    /// `update_record` RPC unless they opt into `capabilities.optimistic_concurrency`.
+    /// When unsupported, this default implementation delegates directly to
+    /// [`DatabaseDriver::update_record`].
+    #[allow(clippy::too_many_arguments)]
+    async fn update_record_with_expected(
+        &self,
+        params: &ConnectionParams,
+        table: &str,
+        pk_map: &std::collections::HashMap<String, serde_json::Value>,
+        col_name: &str,
+        new_val: serde_json::Value,
+        expected_values: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        schema: Option<&str>,
+        max_blob_size: u64,
+    ) -> Result<u64, String> {
+        let _ = expected_values;
+        self.update_record(
+            params,
+            table,
+            pk_map,
+            col_name,
+            new_val,
+            schema,
+            max_blob_size,
+        )
+        .await
+    }
 
     async fn delete_record(
         &self,
@@ -1546,6 +1860,36 @@ pub trait DatabaseDriver: Send + Sync {
         Err("User management is not supported by this driver".into())
     }
 
+    async fn list_server_sessions(
+        &self,
+        _params: &ConnectionParams,
+    ) -> Result<Vec<ServerSession>, String> {
+        Err("Server sessions are not supported by this driver".into())
+    }
+
+    async fn list_server_session_waits(
+        &self,
+        _params: &ConnectionParams,
+    ) -> Result<ServerSessionWaitsResult, String> {
+        Ok(ServerSessionWaitsResult::unsupported())
+    }
+
+    async fn cancel_server_session(
+        &self,
+        _params: &ConnectionParams,
+        _session_id: &str,
+    ) -> Result<(), String> {
+        Err("Server sessions are not supported by this driver".into())
+    }
+
+    async fn terminate_server_session(
+        &self,
+        _params: &ConnectionParams,
+        _session_id: &str,
+    ) -> Result<(), String> {
+        Err("Server sessions are not supported by this driver".into())
+    }
+
     /// Returns the grants of one account as raw SQL statements
     /// (e.g. the output of MySQL's `SHOW GRANTS FOR`).
     async fn get_db_user_grants(
@@ -1570,13 +1914,14 @@ pub trait DatabaseDriver: Send + Sync {
         Err("User management is not supported by this driver".into())
     }
 
-    /// Creates an account with the given password.
+    /// Creates an account with the given password and optional login capability.
     async fn create_db_user(
         &self,
         _params: &ConnectionParams,
         _user: &str,
         _host: &str,
         _password: &str,
+        _login: Option<bool>,
     ) -> Result<(), String> {
         Err("User management is not supported by this driver".into())
     }
@@ -1603,15 +1948,18 @@ pub trait DatabaseDriver: Send + Sync {
     }
 
     /// Grants (`grant == true`) or revokes a set of privileges for an
-    /// account. Scope: global (`database == None`), one database
-    /// (`db.*`), or one table (`db.table` when `table` is `Some`).
+    /// account. Scope: global (`database == None && schema == None`), one
+    /// database (`db.*`), one schema (`SCHEMA "s"`), or one table
+    /// (`db.table` / `schema.table` when `table` is `Some`).
     /// Drivers must validate `privileges` against their own allowlist.
+    #[allow(clippy::too_many_arguments)]
     async fn apply_db_user_privileges(
         &self,
         _params: &ConnectionParams,
         _user: &str,
         _host: &str,
         _database: Option<&str>,
+        _schema: Option<&str>,
         _table: Option<&str>,
         _privileges: &[String],
         _grant: bool,
@@ -1638,4 +1986,15 @@ pub trait DatabaseDriver: Send + Sync {
         params: &ConnectionParams,
         schema: Option<&str>,
     ) -> Result<HashMap<String, Vec<ForeignKey>>, String>;
+}
+
+/// Spawns the held future when dropped, so it outlives a cancelled caller.
+struct SpawnOnDrop(Option<futures::future::BoxFuture<'static, ()>>);
+
+impl Drop for SpawnOnDrop {
+    fn drop(&mut self) {
+        if let (Some(task), Ok(runtime)) = (self.0.take(), tokio::runtime::Handle::try_current()) {
+            runtime.spawn(task);
+        }
+    }
 }

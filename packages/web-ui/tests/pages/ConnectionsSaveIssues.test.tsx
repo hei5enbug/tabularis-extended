@@ -9,8 +9,6 @@ const mocks = vi.hoisted(() => ({
     connections: [] as SavedConnection[],
     drivers: [] as unknown[],
     loadConnections: vi.fn(),
-    migrateConnection: vi.fn(),
-    undoMigration: vi.fn(),
     navigate: vi.fn(),
     openConnectionInNewWindow: vi.fn(),
     createSqliteDatabase: vi.fn(),
@@ -105,21 +103,6 @@ vi.mock('../../src/hooks/useCreateSqliteDatabase', () => ({
     }),
 }));
 
-vi.mock('../../src/hooks/useBuiltinDriverMigration', () => ({
-    useBuiltinPostgresMigration: () => ({
-        builtinId: 'postgres',
-        pluginId: 'postgresql',
-        builtinConnections: [],
-        needsMigration: false,
-        pluginReady: false,
-        registryOffline: false,
-        banner: null,
-        dismissBanner: vi.fn(),
-        migrateConnection: mocks.migrateConnection,
-        undoMigration: mocks.undoMigration,
-    }),
-}));
-
 vi.mock('../../src/hooks/useConnectionCatalogue', () => ({
     useConnectionCatalogue: () => ({
         groups: [],
@@ -159,24 +142,6 @@ const sqliteDriver = {
     is_builtin: true,
     capabilities: {file_based: true, folder_based: false},
 };
-
-const postgresDrivers = [
-    {
-        id: 'postgres',
-        name: 'PostgreSQL (built-in)',
-        version: '1.0.0',
-        is_builtin: true,
-        capabilities: {file_based: false, folder_based: false},
-        deprecated: {replacement_id: 'postgresql'},
-    },
-    {
-        id: 'postgresql',
-        name: 'PostgreSQL',
-        version: '1.0.0',
-        is_builtin: false,
-        capabilities: {file_based: false, folder_based: false},
-    },
-];
 
 function setConnection(connection: SavedConnection) {
     mocks.connections.splice(0, mocks.connections.length, connection);
@@ -242,35 +207,5 @@ describe('Connections save issues', () => {
         const banner = await screen.findByText(/connections\.saveIssue\.recovery/);
         expect(banner).toHaveTextContent('"names":"Prod orders"');
         expect(screen.queryByText('connections.failDuplicate')).not.toBeInTheDocument();
-    });
-
-    it('드라이버 전환이 다른 곳의 변경과 충돌하면 충돌 안내를 알림으로 보여준다', async () => {
-        // given
-        mocks.drivers.splice(0, mocks.drivers.length, ...postgresDrivers);
-        setConnection({
-            id: 'conn-pg',
-            name: 'Legacy PG',
-            params: {driver: 'postgres', database: 'app'},
-        } as SavedConnection);
-        mocks.migrateConnection.mockResolvedValue({
-            connectionId: 'conn-pg',
-            connectionName: 'Legacy PG',
-            status: 'failed',
-            error: 'CONNECTION_CONFLICT',
-            pluginId: 'postgresql',
-        });
-        const {showToast} = renderPage();
-        fireEvent.click(screen.getByTitle('migration.switchToPlugin'));
-
-        // when
-        fireEvent.click(screen.getByText('confirm-modal'));
-
-        // then
-        await waitFor(() =>
-            expect(showToast).toHaveBeenCalledWith(
-                'connections.saveIssue.conflict',
-                expect.objectContaining({kind: 'error'}),
-            ),
-        );
     });
 });

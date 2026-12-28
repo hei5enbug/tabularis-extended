@@ -288,6 +288,7 @@ pub fn create_connection(
             environment: draft.environment.clone(),
             revision: crate::models::INITIAL_REVISION,
             managed: false,
+            managed_by: None,
         };
         file.connections.push(connection.clone());
         Ok(connection)
@@ -398,6 +399,7 @@ pub fn update_connection(
             environment: edit.environment.clone(),
             revision,
             managed: false,
+            managed_by: existing.managed_by.clone(),
         };
         file.connections[index] = updated.clone();
         Ok(UpdateOutcome {

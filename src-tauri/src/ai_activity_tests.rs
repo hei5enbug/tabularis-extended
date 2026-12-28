@@ -28,6 +28,8 @@ mod tests {
             error: None,
             client_hint: Some("claude-desktop".to_string()),
             approval_id: None,
+            preview_sql: None,
+            preview_stale: None,
         }
     }
 
@@ -47,6 +49,27 @@ mod tests {
         let read = read_events_in(tmp.path(), &EventFilter::default()).unwrap();
         assert_eq!(read.len(), 1);
         assert_eq!(read[0], ev);
+    }
+
+    #[test]
+    fn the_preview_fields_are_optional_in_the_log() {
+        let without = make_event("a", "s", "run_query", "2026-04-24T10:00:00Z");
+        let line = serde_json::to_string(&without).unwrap();
+        // An entry without a preview looks like one from an older build.
+        assert!(!line.contains("preview"), "{line}");
+        assert_eq!(
+            serde_json::from_str::<AiActivityEvent>(&line).unwrap(),
+            without
+        );
+
+        let with = AiActivityEvent {
+            preview_sql: Some("SELECT 1".to_string()),
+            preview_stale: Some(true),
+            ..without
+        };
+        let line = serde_json::to_string(&with).unwrap();
+        assert!(line.contains("\"previewSql\":\"SELECT 1\""), "{line}");
+        assert!(line.contains("\"previewStale\":true"), "{line}");
     }
 
     #[test]
@@ -544,27 +567,71 @@ mod tests {
     }
 
     const APPENDED_STATEMENT_KEYWORDS: [&str; 44] = [
-        "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "TRUNCATE", "CREATE", "ALTER",
-        "DROP", "RENAME", "GRANT", "REVOKE", "DENY", "EXEC", "EXECUTE", "CALL", "DECLARE", "SET",
-        "BEGIN", "COMMIT", "ROLLBACK", "SAVE", "USE", "BACKUP", "RESTORE", "DBCC", "KILL",
-        "SHUTDOWN", "RECONFIGURE", "BULK", "OPENROWSET", "OPENDATASOURCE", "OPENQUERY", "WAITFOR",
-        "GO", "COPY", "VACUUM", "LOCK", "LOAD", "ATTACH", "DETACH", "PRAGMA", "HANDLER",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "UPSERT",
+        "REPLACE",
+        "TRUNCATE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "RENAME",
+        "GRANT",
+        "REVOKE",
+        "DENY",
+        "EXEC",
+        "EXECUTE",
+        "CALL",
+        "DECLARE",
+        "SET",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVE",
+        "USE",
+        "BACKUP",
+        "RESTORE",
+        "DBCC",
+        "KILL",
+        "SHUTDOWN",
+        "RECONFIGURE",
+        "BULK",
+        "OPENROWSET",
+        "OPENDATASOURCE",
+        "OPENQUERY",
+        "WAITFOR",
+        "GO",
+        "COPY",
+        "VACUUM",
+        "LOCK",
+        "LOAD",
+        "ATTACH",
+        "DETACH",
+        "PRAGMA",
+        "HANDLER",
     ];
 
     #[test]
     fn 세미콜론_없이_이어붙인_문장_키워드는_읽기로_분류하지_않는다() {
         // given
-        let leads = ["SELECT TOP (1) 1 AS n", "(SELECT 1) UNION ALL (SELECT 2)", "WITH c AS (SELECT 1 AS n) SELECT n FROM c"];
+        let leads = [
+            "SELECT TOP (1) 1 AS n",
+            "(SELECT 1) UNION ALL (SELECT 2)",
+            "WITH c AS (SELECT 1 AS n) SELECT n FROM c",
+        ];
 
         // when
         let actual: Vec<(String, &str)> = leads
             .iter()
             .flat_map(|lead| {
-                APPENDED_STATEMENT_KEYWORDS
-                    .iter()
-                    .flat_map(move |keyword| {
-                        [format!("{lead} {keyword} dbo.audit"), format!("{lead}\n{}", keyword.to_lowercase())]
-                    })
+                APPENDED_STATEMENT_KEYWORDS.iter().flat_map(move |keyword| {
+                    [
+                        format!("{lead} {keyword} dbo.audit"),
+                        format!("{lead}\n{}", keyword.to_lowercase()),
+                    ]
+                })
             })
             .map(|text| {
                 let kind = classify_query_kind(&text);
@@ -600,10 +667,18 @@ mod tests {
             .iter()
             .flat_map(|query| {
                 dialects.map(|dialect| {
-                    (*query, dialect, classify_query_kind_for_dialect(query, dialect))
+                    (
+                        *query,
+                        dialect,
+                        classify_query_kind_for_dialect(query, dialect),
+                    )
                 })
             })
-            .chain(queries.iter().map(|query| (*query, None, classify_query_kind(query))))
+            .chain(
+                queries
+                    .iter()
+                    .map(|query| (*query, None, classify_query_kind(query))),
+            )
             .collect();
 
         // then
@@ -639,7 +714,10 @@ mod tests {
         ];
 
         // when
-        let actual: Vec<&str> = statements.iter().map(|text| classify_query_kind(text)).collect();
+        let actual: Vec<&str> = statements
+            .iter()
+            .map(|text| classify_query_kind(text))
+            .collect();
 
         // then
         assert!(actual.iter().all(|kind| *kind != "select"), "{actual:?}");
@@ -1468,7 +1546,10 @@ mod tests {
             "PRAGMA journal_mode = WAL",
         ];
         // when
-        let actual: Vec<_> = statements.iter().map(|sql| classify_query_kind(sql)).collect();
+        let actual: Vec<_> = statements
+            .iter()
+            .map(|sql| classify_query_kind(sql))
+            .collect();
         // then
         assert!(actual.iter().all(|kind| *kind != "select"), "{actual:?}");
     }
@@ -1486,7 +1567,10 @@ mod tests {
             "SELECT 1;",
         ];
         // when
-        let actual: Vec<_> = statements.iter().map(|sql| classify_query_kind(sql)).collect();
+        let actual: Vec<_> = statements
+            .iter()
+            .map(|sql| classify_query_kind(sql))
+            .collect();
         // then
         assert!(actual.iter().all(|kind| *kind == "select"), "{actual:?}");
     }
@@ -1504,7 +1588,10 @@ mod tests {
             "SELECT $$a; b$$",
         ];
         // when
-        let actual: Vec<_> = statements.iter().map(|sql| classify_query_kind(sql)).collect();
+        let actual: Vec<_> = statements
+            .iter()
+            .map(|sql| classify_query_kind(sql))
+            .collect();
         // then
         assert!(actual.iter().all(|kind| *kind != "select"), "{actual:?}");
     }
@@ -1533,7 +1620,10 @@ mod tests {
             "SELECT U&\"pg\\0063ancel_backend\"(1)",
         ];
         // when
-        let actual: Vec<_> = statements.iter().map(|sql| classify_query_kind(sql)).collect();
+        let actual: Vec<_> = statements
+            .iter()
+            .map(|sql| classify_query_kind(sql))
+            .collect();
         // then
         assert!(actual.iter().all(|kind| *kind == "write"), "{actual:?}");
     }
@@ -1549,7 +1639,10 @@ mod tests {
             "SELECT pid, query FROM pg_stat_activity WHERE state <> 'idle'",
         ];
         // when
-        let actual: Vec<_> = statements.iter().map(|sql| classify_query_kind(sql)).collect();
+        let actual: Vec<_> = statements
+            .iter()
+            .map(|sql| classify_query_kind(sql))
+            .collect();
         // then
         assert!(actual.iter().all(|kind| *kind == "select"), "{actual:?}");
     }
@@ -1640,7 +1733,10 @@ mod tests {
             "SELECT /*M!100000 GET_LOCK('a', 0), */ 1",
         ];
         // when
-        let actual: Vec<_> = statements.iter().map(|sql| classify_query_kind(sql)).collect();
+        let actual: Vec<_> = statements
+            .iter()
+            .map(|sql| classify_query_kind(sql))
+            .collect();
         // then
         assert!(actual.iter().all(|kind| *kind != "select"), "{actual:?}");
     }
@@ -1654,7 +1750,10 @@ mod tests {
             "SELECT 1 /*+ hint */",
         ];
         // when
-        let actual: Vec<_> = statements.iter().map(|sql| classify_query_kind(sql)).collect();
+        let actual: Vec<_> = statements
+            .iter()
+            .map(|sql| classify_query_kind(sql))
+            .collect();
         // then
         assert!(actual.iter().all(|kind| *kind == "select"), "{actual:?}");
     }

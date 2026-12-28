@@ -1,184 +1,314 @@
-import {fireEvent, render, screen, waitFor, within} from '@testing-library/react';
+import {act, fireEvent, render, screen, waitFor, within} from '@testing-library/react';
 import {beforeEach, describe, expect, it, vi} from 'vitest';
-import {AiApprovalModal} from '../../../src/components/modals/AiApprovalModal';
-import type {PendingApproval} from '../../../src/types/ai';
+import type {DmlPreview} from '@/api/contract';
+import {AiApprovalModal} from '@/components/modals/AiApprovalModal';
+import {TabularisClientContext} from '@/contexts/TabularisClientContext';
+import type {PendingApproval} from '@/types/ai';
 
-vi.mock('lucide-react', () => vi.importActual('lucide-react'));
+vi.mock('react-i18next', () => ({
+    useTranslation: () => ({
+        t: (key: string, options?: Record<string, unknown>) =>
+            options ? `${key} ${JSON.stringify(options)}` : key,
+        i18n: {language: 'en'},
+    }),
+}));
 
-vi.mock('../../../src/components/ui/LazyMonaco', () => ({
+// The shared setup replaces the icons with a short list that lacks this dialog's.
+vi.mock('lucide-react', async (importOriginal) => importOriginal());
+vi.mock('@/hooks/useEditorTheme', () => ({useEditorTheme: () => ({id: 'test'})}));
+vi.mock('@/hooks/useSettings', () => ({
+    useSettings: () => ({settings: {displayTimezone: 'UTC'}}),
+}));
+vi.mock('@/themes/themeUtils', () => ({loadMonacoTheme: vi.fn()}));
+vi.mock('@/themes/themeRuntime', () => ({getMonacoThemeId: () => 'test'}));
+vi.mock('@/components/explain/VisualExplainView', () => ({VisualExplainView: () => null}));
+vi.mock('@/components/ui/LazyMonaco', () => ({
     MonacoEditor: ({
         value,
         onChange,
         options,
     }: {
-        value?: string;
-        onChange?: (value: string | undefined) => void;
-        options?: {readOnly?: boolean};
+        value: string;
+        onChange: (value: string) => void;
+        options: {readOnly: boolean};
     }) => (
         <textarea
-            aria-label="query-editor"
-            value={value ?? ''}
-            readOnly={options?.readOnly === true}
-            onChange={(event) => onChange?.(event.target.value)}
+            data-testid="query"
+            value={value}
+            readOnly={options.readOnly}
+            onChange={(event) => onChange(event.target.value)}
         />
     ),
 }));
 
-vi.mock('../../../src/hooks/useEditorTheme', () => ({
-    useEditorTheme: () => ({id: 'test-theme'}),
-}));
+const QUERY = "UPDATE customers SET country = 'DE' WHERE country = 'FR'";
+const EDITED = "UPDATE customers SET country = 'DE' WHERE country = 'ES'";
 
-vi.mock('../../../src/themes/themeUtils', () => ({
-    loadMonacoTheme: vi.fn(),
-}));
+const approval: PendingApproval = {
+    id: 'approval-1',
+    createdAt: '2026-12-17T10:00:00Z',
+    sessionId: 'mcp-session',
+    connectionId: 'connection-1',
+    connectionName: 'Fixture',
+    query: QUERY,
+    queryKind: 'write',
+    clientHint: null,
+    explainPlan: null,
+    explainError: 'no plan',
+};
 
-vi.mock('../../../src/themes/themeRuntime', () => ({
-    getMonacoThemeId: (id: string) => id,
-}));
-
-vi.mock('../../../src/components/explain/VisualExplainView', () => ({
-    VisualExplainView: () => null,
-}));
-
-function approval(overrides: Partial<PendingApproval> = {}): PendingApproval {
+function preview(overrides: Partial<DmlPreview> = {}): DmlPreview {
     return {
-        id: 'approval-1',
-        createdAt: '2026-10-21T00:00:00Z',
-        sessionId: 'session-1',
-        connectionId: 'fixture',
-        connectionName: 'Fixture DB',
-        query: 'UPDATE accounts SET active = 1',
-        queryKind: 'write',
-        clientHint: null,
-        explainPlan: null,
-        explainError: null,
+        kind: 'update',
+        target: '"customers"',
+        sourceSql: QUERY,
+        connectionId: 'connection-1',
+        schema: null,
+        database: null,
+        previewSql: 'SELECT 1',
+        assignedColumns: ['country'],
+        hasFilter: true,
+        limit: 10,
+        matchedRows: 13,
+        truncated: true,
+        computedAt: '2026-12-17T10:00:05Z',
+        triggers: 0,
+        rules: 0,
+        rowSecurity: false,
+        result: {
+            columns: ['country (current)', 'country (proposed)', 'id'],
+            rows: [['FR', 'DE', 1]],
+            affected_rows: 0,
+        },
         ...overrides,
-    };
+    } as DmlPreview;
 }
 
-function serviceApproval(
-    operation: string,
-    shown: Record<string, unknown>,
-    credentialRetarget = false,
-): PendingApproval {
-    return approval({
-        query: JSON.stringify({operation, ...shown}),
-        queryKind: `service:${operation}` as PendingApproval['queryKind'],
-        clientHint: 'service',
-        editable: false,
-        service: {operation, requestHash: 'a'.repeat(64), credentialRetarget},
-    });
-}
+const call = vi.fn();
 
-function renderModal(pending: PendingApproval) {
-    const onApprove = vi.fn();
-    const onDeny = vi.fn();
-    render(
-        <AiApprovalModal
-            approval={pending}
-            onApprove={onApprove}
-            onDeny={onDeny}
-            onClose={vi.fn()}
-        />,
+function modal(current: PendingApproval, handlers: Record<string, unknown> = {}) {
+    return (
+        <TabularisClientContext.Provider value={{call} as never}>
+            <AiApprovalModal
+                approval={current}
+                onApprove={vi.fn()}
+                onDeny={vi.fn()}
+                onClose={vi.fn()}
+                {...handlers}
+            />
+        </TabularisClientContext.Provider>
     );
-    return {onApprove, onDeny};
 }
 
-describe('AiApprovalModal', () => {
+const matched = (rows: string) => `editor.dmlPreview.matched ${JSON.stringify({rows})}`;
+const reason = (text: string) => `aiApproval.previewUnavailable ${JSON.stringify({reason: text})}`;
+const refresh = () => screen.getByRole('button', {name: 'aiApproval.previewRefresh'});
+const edit = (text: string) =>
+    fireEvent.change(screen.getByTestId('query'), {target: {value: text}});
+
+describe('AiApprovalModal row preview', () => {
     beforeEach(() => {
-        vi.clearAllMocks();
+        call.mockReset();
+        call.mockResolvedValue(preview());
     });
 
-    it('수정할 수 없는 서비스 승인은 쿼리 편집 없이 작업과 요청 요약만 보여준다', async () => {
-        // given
-        const pending = serviceApproval('row.update', {
-            input: {target: {table: 'accounts'}, fields: ['active'], change_count: 1},
-        });
-        const {onApprove} = renderModal(pending);
+    it('asks for the preview by approval ID when the dialog opens', async () => {
+        render(modal(approval));
 
-        // when
-        fireEvent.click(screen.getByText('aiApproval.approve'));
-
-        // then
-        expect(screen.queryByText('aiApproval.editQuery')).not.toBeInTheDocument();
-        expect(screen.queryByLabelText('query-editor')).not.toBeInTheDocument();
-        expect(screen.getByText('row.update')).toBeInTheDocument();
-        expect(screen.getByText('aiApproval.service.locked')).toBeInTheDocument();
-        expect(screen.getByLabelText('aiApproval.service.request')).toHaveTextContent(
-            '"table": "accounts"',
-        );
-        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-        await waitFor(() => expect(onApprove).toHaveBeenCalledWith(undefined));
+        await screen.findByText(matched('13'));
+        expect(call).toHaveBeenCalledTimes(1);
+        expect(call).toHaveBeenCalledWith('preview_pending_approval', {approvalId: 'approval-1'});
     });
 
-    it('저장된 자격 증명을 새 대상으로 보내는 연결 수정 승인은 경고와 전체 변경 내용을 보여준다', () => {
-        // given
-        const pending = serviceApproval(
-            'connection.update',
-            {
-                input: {
-                    patch: {settings: {host: 'elsewhere.example', database: 'fixture'}},
-                },
-                connection_id: 'fixture',
-                credential_retarget: true,
-            },
-            true,
-        );
+    it('shows the count, the sample size, both values and the time of an UPDATE', async () => {
+        render(modal(approval));
 
-        // when
-        renderModal(pending);
-
-        // then
-        expect(screen.getByRole('alert')).toHaveTextContent('aiApproval.service.retargetTitle');
+        await screen.findByText(matched('13'));
+        expect(
+            screen.getByText('editor.dmlPreview.showing {"shown":"10","matched":"13"}'),
+        ).toBeInTheDocument();
+        expect(
+            screen.getByText('aiApproval.previewComputedAt {"time":"10:00:05"}'),
+        ).toBeInTheDocument();
+        expect(screen.getByText('editor.dmlPreview.notConverted')).toBeInTheDocument();
         const table = screen.getByRole('table');
-        expect(within(table).getByText('settings.host')).toBeInTheDocument();
-        expect(within(table).getByText('elsewhere.example')).toBeInTheDocument();
-        expect(within(table).getByText('settings.database')).toBeInTheDocument();
-        expect(screen.getByText('Fixture DB (fixture)')).toBeInTheDocument();
+        expect(within(table).getByText('country (current)')).toBeInTheDocument();
+        expect(within(table).getByText('country (proposed)')).toBeInTheDocument();
+        expect(within(table).getByText('FR')).toBeInTheDocument();
+        expect(within(table).getByText('DE')).toBeInTheDocument();
     });
 
-    it('새 연결 생성 승인은 새 연결 대상과 모든 설정을 보여주고 재지정 경고는 띄우지 않는다', () => {
-        // given
-        const pending = serviceApproval('connection.create', {
-            input: {
-                name: 'Created',
-                driver: 'postgresql-plus',
-                settings: {host: 'localhost', port: 5432},
-                credential_ref: null,
-            },
-            connection_id: null,
-            credential_retarget: false,
-        });
+    it('shows every matching row of a small DELETE without a sample note', async () => {
+        call.mockResolvedValue(
+            preview({
+                kind: 'delete',
+                assignedColumns: [],
+                matchedRows: 1,
+                truncated: false,
+                result: {columns: ['id'], rows: [[7]], affected_rows: 0} as never,
+            }),
+        );
+        render(modal(approval));
 
-        // when
-        renderModal({...pending, connectionId: '', connectionName: 'Created'});
-
-        // then
-        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-        expect(screen.getByText('aiApproval.service.newConnection')).toBeInTheDocument();
-        const table = screen.getByRole('table');
-        expect(within(table).getByText('Created')).toBeInTheDocument();
-        expect(within(table).getByText('settings.port')).toBeInTheDocument();
-        expect(within(table).getByText('5432')).toBeInTheDocument();
+        await screen.findByText(matched('1'));
+        expect(screen.getByRole('table')).toHaveTextContent('7');
+        expect(screen.queryByText(/editor\.dmlPreview\.showing/)).not.toBeInTheDocument();
+        expect(screen.queryByText('editor.dmlPreview.notConverted')).not.toBeInTheDocument();
     });
 
-    it('기존의 편집 가능한 승인은 이전처럼 쿼리를 고쳐서 승인할 수 있다', async () => {
-        // given
-        const {onApprove} = renderModal(approval());
+    it('says so when no row matches', async () => {
+        call.mockResolvedValue(
+            preview({
+                matchedRows: 0,
+                truncated: false,
+                result: {columns: ['id'], rows: [], affected_rows: 0} as never,
+            }),
+        );
+        render(modal(approval));
+
+        await screen.findByText(matched('0'));
+        expect(screen.getByText('editor.dmlPreview.empty')).toBeInTheDocument();
+        expect(screen.queryByRole('table')).not.toBeInTheDocument();
+    });
+
+    it('warns when the statement can affect other rows than the count', async () => {
+        call.mockResolvedValue(preview({rowSecurity: true, triggers: 2, hasFilter: false}));
+        render(modal(approval));
+
+        await screen.findByText(matched('13'));
+        expect(screen.getByText(/editor\.dmlPreview\.rowSecurity/)).toBeInTheDocument();
+        expect(screen.getByText(/editor\.dmlPreview\.triggers/)).toBeInTheDocument();
+        expect(screen.getByText(/editor\.dmlPreview\.noFilter/)).toBeInTheDocument();
+    });
+
+    it('marks the preview stale on an edit and renews it only on Refresh', async () => {
+        render(modal(approval));
+        await screen.findByText(matched('13'));
+        expect(screen.queryByText('aiApproval.previewStale')).not.toBeInTheDocument();
+
         fireEvent.click(screen.getByText('aiApproval.editQuery'));
-        fireEvent.change(screen.getByLabelText('query-editor'), {
-            target: {value: 'UPDATE accounts SET active = 0'},
+        edit(EDITED);
+        expect(screen.getByText('aiApproval.previewStale')).toBeInTheDocument();
+        expect(screen.getByText(matched('13'))).toBeInTheDocument();
+        expect(call).toHaveBeenCalledTimes(1);
+
+        edit(QUERY);
+        expect(screen.queryByText('aiApproval.previewStale')).not.toBeInTheDocument();
+
+        edit(EDITED);
+        call.mockResolvedValue(preview({sourceSql: EDITED, matchedRows: 5, truncated: false}));
+        fireEvent.click(refresh());
+        await screen.findByText(matched('5'));
+        expect(call).toHaveBeenLastCalledWith('preview_pending_approval', {
+            approvalId: 'approval-1',
+            editedQuery: EDITED,
         });
+        expect(screen.queryByText('aiApproval.previewStale')).not.toBeInTheDocument();
+    });
 
-        // when
-        fireEvent.click(screen.getByText('aiApproval.approve'));
+    it('marks an edit that is locked again as the original query', async () => {
+        render(modal(approval));
+        await screen.findByText(matched('13'));
 
-        // then
-        expect(screen.getByLabelText('query-editor')).not.toHaveAttribute('readonly');
-        expect(screen.getByText('aiApproval.preflightPlan')).toBeInTheDocument();
-        expect(screen.queryByText('aiApproval.service.locked')).not.toBeInTheDocument();
-        await waitFor(() =>
-            expect(onApprove).toHaveBeenCalledWith('UPDATE accounts SET active = 0'),
+        fireEvent.click(screen.getByText('aiApproval.editQuery'));
+        edit(EDITED);
+        fireEvent.click(screen.getByText('aiApproval.lockQuery'));
+        expect(screen.queryByText('aiApproval.previewStale')).not.toBeInTheDocument();
+    });
+
+    it('says the plan is for the original query after an edit', async () => {
+        render(modal(approval));
+        await screen.findByText(matched('13'));
+        expect(screen.queryByText('aiApproval.planForOriginal')).not.toBeInTheDocument();
+
+        fireEvent.click(screen.getByText('aiApproval.editQuery'));
+        edit(EDITED);
+        expect(screen.getByText('aiApproval.planForOriginal')).toBeInTheDocument();
+        fireEvent.click(refresh());
+        await waitFor(() => expect(call).toHaveBeenCalledTimes(2));
+        expect(screen.getByText('aiApproval.planForOriginal')).toBeInTheDocument();
+
+        edit(QUERY);
+        expect(screen.queryByText('aiApproval.planForOriginal')).not.toBeInTheDocument();
+    });
+
+    it('shows why there is no preview and still approves and denies', async () => {
+        call.mockRejectedValue(new Error('Preview does not support subqueries.'));
+        const onApprove = vi.fn();
+        const onDeny = vi.fn();
+        render(modal(approval, {onApprove, onDeny}));
+
+        await screen.findByText(reason('Preview does not support subqueries.'));
+        await act(async () => {
+            fireEvent.click(screen.getByText('aiApproval.approve'));
+        });
+        expect(onApprove).toHaveBeenCalledWith(undefined);
+        await act(async () => {
+            fireEvent.click(screen.getByText('aiApproval.deny'));
+        });
+        expect(onDeny).toHaveBeenCalledWith(undefined);
+    });
+
+    it('approves while the preview is still running', async () => {
+        call.mockReturnValue(new Promise(() => {}));
+        const onApprove = vi.fn();
+        render(modal(approval, {onApprove}));
+
+        expect(screen.getByText('aiApproval.previewLoading')).toBeInTheDocument();
+        await act(async () => {
+            fireEvent.click(screen.getByText('aiApproval.approve'));
+        });
+        expect(onApprove).toHaveBeenCalledTimes(1);
+    });
+
+    it('hides the old count while it counts again', async () => {
+        render(modal(approval));
+        await screen.findByText(matched('13'));
+
+        call.mockReturnValue(new Promise(() => {}));
+        fireEvent.click(refresh());
+        expect(screen.getByText('aiApproval.previewLoading')).toBeInTheDocument();
+        expect(screen.queryByText(matched('13'))).not.toBeInTheDocument();
+        expect(refresh()).toBeDisabled();
+    });
+
+    it('replaces the old count with the reason when a refresh fails', async () => {
+        render(modal(approval));
+        await screen.findByText(matched('13'));
+
+        call.mockRejectedValue(new Error('The preview timed out after 15 seconds.'));
+        fireEvent.click(refresh());
+        await screen.findByText(reason('The preview timed out after 15 seconds.'));
+        expect(screen.queryByText(matched('13'))).not.toBeInTheDocument();
+    });
+
+    it('starts the next approval without the count of the previous one', async () => {
+        const {rerender} = render(modal(approval));
+        await screen.findByText(matched('13'));
+
+        call.mockReturnValue(new Promise(() => {}));
+        rerender(modal({...approval, id: 'approval-2', query: EDITED}));
+        expect(screen.getByText('aiApproval.previewLoading')).toBeInTheDocument();
+        expect(screen.queryByText(matched('13'))).not.toBeInTheDocument();
+        expect(refresh()).toBeDisabled();
+    });
+
+    it('drops an answer that arrives after the next approval is shown', async () => {
+        let answerFirst: (value: DmlPreview) => void = () => {};
+        call.mockReturnValueOnce(
+            new Promise<DmlPreview>((resolve) => {
+                answerFirst = resolve;
+            }),
         );
+        const {rerender} = render(modal(approval));
+
+        const next = {...approval, id: 'approval-2', query: EDITED};
+        call.mockResolvedValue(preview({sourceSql: EDITED, matchedRows: 5, truncated: false}));
+        rerender(modal(next));
+        await screen.findByText(matched('5'));
+
+        await act(async () => answerFirst(preview()));
+        expect(screen.getByText(matched('5'))).toBeInTheDocument();
+        expect(screen.queryByText(matched('13'))).not.toBeInTheDocument();
     });
 });

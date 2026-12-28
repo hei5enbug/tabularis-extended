@@ -166,12 +166,7 @@ impl JobManager {
         let statuses = self
             .active_handles()
             .into_iter()
-            .filter_map(|(id, job)| {
-                job.record
-                    .lock()
-                    .ok()
-                    .map(|record| (id, record.status))
-            })
+            .filter_map(|(id, job)| job.record.lock().ok().map(|record| (id, record.status)))
             .collect();
         LiveJobs {
             instance_id: self.instance_id.clone(),

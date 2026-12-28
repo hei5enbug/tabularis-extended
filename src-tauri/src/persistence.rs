@@ -1,15 +1,47 @@
-use crate::models::{ConnectionGroup, ConnectionParams, ConnectionsFile, SavedConnection};
+use crate::models::{
+    ConnectionGroup, ConnectionParams, ConnectionsFile, K8sConnection, SavedConnection,
+    SshConnection,
+};
 use crate::services::{
     contracts::{ErrorCode, Outcome},
     error::{failure, ServiceResult},
     security::digest,
 };
 use fs2::FileExt;
+use once_cell::sync::Lazy;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Number of writes this process made to each of `connections.json`,
+/// `ssh_connections.json` and `k8s_connections.json`, by path. Bumped while the
+/// file's lock is held, so a reader holding the same lock can tell whether the
+/// file changed since it last looked (the team share does, before writing a
+/// sync result back; the connection cache does, before serving an entry).
+static FILE_GENERATIONS: Lazy<Mutex<HashMap<PathBuf, u64>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+/// Writes made so far to the connection file at `path`.
+pub fn file_generation(path: &Path) -> u64 {
+    FILE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(path)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn bump_file_generation(path: &Path) {
+    *FILE_GENERATIONS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .entry(path.to_path_buf())
+        .or_insert(0) += 1;
+}
 
 /// Holds the profile lock of the connections file at `path` for the whole
 /// `operation`, so recovery inside it cannot overwrite a concurrent edit. The
@@ -404,6 +436,9 @@ fn publish_connections(
         for key in &connection.plugin_secret_keys {
             connection.params.extra.remove(key);
         }
+        if connection.is_managed() {
+            crate::managed::strip_connection_secrets(&mut connection.params);
+        }
         let in_keychain = connection.params.save_in_keychain.unwrap_or(false);
         if in_keychain || connection.params.credential_profile_id.is_some() {
             connection.params.password = None;
@@ -420,7 +455,9 @@ fn publish_connections(
     if bytes.len() as u64 > MAX_CONNECTION_BYTES {
         return Err(failure(ErrorCode::ResourceLimit));
     }
-    service_write_atomic(path, &bytes)
+    service_write_atomic(path, &bytes)?;
+    bump_file_generation(path);
+    Ok(())
 }
 
 pub fn transact_connections<T>(
@@ -439,6 +476,62 @@ pub fn transact_connections<T>(
         publish_connections(path, &file, &raw, &previous)?;
     }
     Ok(result)
+}
+
+/// Load `ssh_connections.json`. A missing file is an empty list; an
+/// unparseable one is an error, so a caller never writes an empty list over
+/// profiles it could not read.
+pub fn load_ssh_connections_file(path: &Path) -> Result<Vec<SshConnection>, String> {
+    load_json_list(path)
+}
+
+/// Write `ssh_connections.json`, keeping the secrets of managed profiles out
+/// of it: those belong to their source (see [`crate::managed`]). Call with
+/// `application::tunnels::with_ssh_profiles_exclusive` held.
+pub fn write_ssh_connections_file(path: &Path, profiles: &[SshConnection]) -> Result<(), String> {
+    let to_save: Vec<SshConnection> = profiles
+        .iter()
+        .map(|profile| {
+            let mut copy = profile.clone();
+            if copy.is_managed() {
+                crate::managed::strip_ssh_secrets(&mut copy);
+            }
+            copy
+        })
+        .collect();
+    write_json_list(path, &to_save)?;
+    bump_file_generation(path);
+    Ok(())
+}
+
+/// Load `k8s_connections.json`, with the same rules as
+/// [`load_ssh_connections_file`].
+pub fn load_k8s_connections_file(path: &Path) -> Result<Vec<K8sConnection>, String> {
+    load_json_list(path)
+}
+
+/// Write `k8s_connections.json`. Call with
+/// `application::tunnels::with_k8s_profiles_exclusive` held.
+pub fn write_k8s_connections_file(path: &Path, profiles: &[K8sConnection]) -> Result<(), String> {
+    write_json_list(path, profiles)?;
+    bump_file_generation(path);
+    Ok(())
+}
+
+fn load_json_list<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let content = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    serde_json::from_str(&content).map_err(|error| error.to_string())
+}
+
+fn write_json_list(path: &Path, values: &[impl serde::Serialize]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let content = serde_json::to_string_pretty(values).map_err(|error| error.to_string())?;
+    write_private_file(path, content)
 }
 
 /// Writes `contents` so that, on Unix, the file is readable and writable only

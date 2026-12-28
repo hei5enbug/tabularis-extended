@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
-use super::linked_folders::{MAX_RELATIVE_DEPTH, is_sql_file_name, linked_git_root};
+use super::linked_folders::{is_sql_file_name, linked_git_root, MAX_RELATIVE_DEPTH};
 use crate::sql_file::MAX_SQL_FILE_BYTES;
 
 pub const MAX_SEARCH_RESULTS: usize = 200;
@@ -337,7 +337,8 @@ pub fn search_linked_folder_root_with_cancel(
             };
 
             if matches.len() >= MAX_SEARCH_RESULTS {
-                let probe = search_file_content(&rel_path_str, &content, &query_chars, case_sensitive, 1);
+                let probe =
+                    search_file_content(&rel_path_str, &content, &query_chars, case_sensitive, 1);
                 if !probe.matches.is_empty() || probe.has_more {
                     truncated = true;
                     break 'search_loop;

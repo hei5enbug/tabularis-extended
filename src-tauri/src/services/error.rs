@@ -55,6 +55,7 @@ pub fn failure(code: ErrorCode) -> ServiceError {
 /// Where MCP and CLI write access is set in the Tabularis window.
 pub const READ_ONLY_SETTING_HINT: &str = "To allow writes, open MCP Server in the Tabularis sidebar and, under Read-only mode, check the connection in \"Allow writes from MCP\" (shown while \"Make all MCP queries read-only\" is on) or uncheck it in \"Read-only connections\".";
 pub const CONNECTION_READ_ONLY: &str = "connection_read_only";
+pub const SHARED_OUTSIDE_APP: &str = "shared_outside_app";
 pub const APPROVAL_DENIED: &str = "approval_denied";
 pub const ALLOW_WRITES_GUI_ONLY: &str = "allow_writes_gui_only";
 pub const LOCAL_IPC_INSTANCES: &str = "local_ipc_instances";
@@ -84,6 +85,9 @@ fn refusal_message(code: ErrorCode, reason: &str) -> Option<String> {
         (ErrorCode::WriteNotAllowed, APPROVAL_DENIED) => {
             Some("The write was denied in the Tabularis approval window.".into())
         }
+        (ErrorCode::AuthRequired, SHARED_OUTSIDE_APP) => Some(
+            "The credentials of this connection are shared with a team, and only the Tabularis app can unlock them. Use the connection in the app.".into(),
+        ),
         (ErrorCode::ResourceLimit, LOCAL_IPC_INSTANCES) => Some(
             "64 Tabularis instances (windows, MCP servers and CLI calls) are running for this profile, the most its local-ipc folder holds. Close MCP clients or Tabularis windows you no longer use, then retry.".into(),
         ),

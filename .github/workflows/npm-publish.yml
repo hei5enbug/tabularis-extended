@@ -63,7 +63,7 @@ jobs:
   detect:
     name: Detect unpublished versions
     if: github.repository == 'TabularisDB/tabularis'
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     outputs:
       packages: ${{ steps.detect.outputs.packages }}
     steps:
@@ -177,7 +177,7 @@ jobs:
     needs: [detect, publish]
     # Also after a partial failure: tag whatever did reach npm.
     if: ${{ github.repository == 'TabularisDB/tabularis' && !cancelled() && needs.detect.outputs.packages != '[]' && !inputs.dry_run }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     permissions:
       contents: write # push tags
       issues: write # relabel the release PR
@@ -236,12 +236,12 @@ jobs:
     # tagged; otherwise release-please would refuse to open new release PRs.
     # Releases belong to upstream; the fork never opens release PRs or pushes release tags.
     if: ${{ github.repository == 'TabularisDB/tabularis' && !cancelled() && !inputs.dry_run }}
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     permissions:
       contents: write # release branches
       pull-requests: write
     steps:
-      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+      - uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json

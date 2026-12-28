@@ -23,7 +23,16 @@ import {
     type DialectInput,
     type Statement,
 } from '@/utils/sqlSplitter';
-import {formatSql} from '@/utils/sqlFormat';
+import {
+    DEFAULT_SQL_FORMAT_PRESET,
+    extractCteNamesAtOffset,
+    extractSimpleFromTableNames,
+    formatSqlWithStyle,
+    isSqlFormatPresetId,
+    shouldInsertSemicolonsForSelection,
+    type SqlFormatContext,
+} from '@/utils/sqlFormatStyles';
+import type {DriverCapabilities} from '@/types/plugins';
 import {toSqlList} from '@/utils/editor';
 import {getSqlInvisibleCharacterEdits} from '@/utils/sqlInvisibleCharacters';
 import {isTextCompositionKeyEvent} from '@/utils/keyboardEvents';
@@ -31,7 +40,22 @@ import {registerPendingEditorFlush} from '@/utils/pendingEditorChanges';
 import type {RunContext} from '@/utils/runTarget';
 import {registerSqlFoldingProvider, setSqlFoldingDialect} from '@/utils/sqlFolding';
 import {installSqlFoldPreview} from '@/utils/sqlFoldPreview';
-import {installStatementRunButtons} from '@/utils/sqlStatementRunButtons';
+import {
+    installSqlEditorBookmarks,
+    SQL_BOOKMARK_ACTIONS,
+    SQL_BOOKMARK_SHORTCUTS,
+    type SqlBookmarkCommand,
+} from '@/utils/sqlEditorBookmarks';
+import {
+    installStatementRunButtons,
+    STATEMENT_RUN_BUTTONS_DEBOUNCE_MS,
+} from '@/utils/sqlStatementRunButtons';
+import {
+    buildStatementOutline,
+    findCurrentOutlineIndex,
+    type StatementOutlineEntry,
+} from '@/utils/sqlStatementOutline';
+import {SqlStatementOutline} from './SqlStatementOutline';
 import {
     useSqlDiagnostics,
     type SqlDiagnosticsOptions,
@@ -42,6 +66,11 @@ import {
     isSameEditorCursorStatus,
     type EditorCursorStatus,
 } from '@/utils/editorCursorStatus';
+
+export interface SqlFormatMetadataOptions extends SqlDiagnosticsOptions {
+    /** Active driver capabilities used for dialect-accurate identifier quoting. */
+    capabilities?: DriverCapabilities | null;
+}
 
 interface SqlEditorWrapperProps {
     initialValue: string;
@@ -59,6 +88,12 @@ interface SqlEditorWrapperProps {
     /** Run the whole editor content (Mod+Shift+Enter). */
     onRunAll?: () => void;
     /**
+     * Run the statement under the cursor, then move the cursor to the next
+     * statement (remappable `run_statement_and_advance` shortcut). Editors
+     * that don't pass it leave the key combination to Monaco.
+     */
+    onRunStatementAndAdvance?: () => void;
+    /**
      * Shows a run button in the gutter beside each statement and calls this
      * with the statement's SQL when one is clicked. Requires `dialect`; omit
      * to keep the gutter empty.
@@ -70,8 +105,17 @@ interface SqlEditorWrapperProps {
      * the button with its actual target. Requires `dialect`.
      */
     onRunContextChange?: (context: RunContext) => void;
+    /**
+     * Offers the statement outline: a panel listing each statement with its line
+     * and a preview, opened by the `toggle_statement_outline` shortcut or the
+     * context menu. Omit to leave it out; pass `false` for an editor that is not
+     * the active one, which closes it. Choosing an entry only moves the caret.
+     */
+    statementOutline?: boolean;
     /** Shows the complete query when hovering a collapsed fold. */
     foldPreview?: boolean;
+    /** Line bookmarks for this editor only, with toggle, next, previous and clear commands. */
+    bookmarks?: boolean;
     /**
      * Shows the primary cursor's line and column, and the selection size, in
      * the editor's bottom-left corner. Off by default so embedded editors
@@ -83,6 +127,13 @@ interface SqlEditorWrapperProps {
      * aliases) as editor markers. Omit to leave the editor without them.
      */
     diagnostics?: SqlDiagnosticsOptions;
+    /**
+     * Authoritative relation metadata resolver and driver capabilities bound to
+     * the consumer's exact connection/database/schema target for Format SQL
+     * post-actions (star expansion and identifier qualification), independent of
+     * diagnostics.
+     */
+    formatMetadata?: SqlFormatMetadataOptions;
     /** Present only for the active SQL editor; absence cancels inline requests. */
     inlineCompletion?: AiInlineContext;
 }
@@ -139,12 +190,17 @@ const SqlEditorInternal = ({
     options,
     dialect,
     onRunAll,
+    onRunStatementAndAdvance,
     onRunStatement,
     onRunContextChange,
     foldPreview = false,
+    statementOutline,
+    bookmarks = false,
     cursorStatus = false,
     diagnostics,
+    formatMetadata,
     inlineCompletion,
+    editorKey,
 }: SqlEditorWrapperProps & {editorKey: string}) => {
     const platform = usePlatformCapabilities();
     const updateTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -156,6 +212,7 @@ const SqlEditorInternal = ({
     const [mountedEditor, setMountedEditor] = useState<Parameters<OnMount>[0] | null>(null);
     const [vimStatusNode, setVimStatusNode] = useState<HTMLDivElement | null>(null);
     const foldPreviewRef = useRef<Monaco.IDisposable | null>(null);
+    const bookmarksRef = useRef<Monaco.IDisposable | null>(null);
     // The status is per editor instance: two mounted editors never share it.
     const [editorCursorStatus, setEditorCursorStatus] = useState<EditorCursorStatus | null>(null);
     const [diagnosticsTarget, setDiagnosticsTarget] = useState<SqlDiagnosticsTarget | null>(null);
@@ -166,6 +223,8 @@ const SqlEditorInternal = ({
     onRunRef.current = onRun;
     const onRunAllRef = useRef(onRunAll);
     onRunAllRef.current = onRunAll;
+    const onRunStatementAndAdvanceRef = useRef(onRunStatementAndAdvance);
+    onRunStatementAndAdvanceRef.current = onRunStatementAndAdvance;
     const onRunStatementRef = useRef(onRunStatement);
     onRunStatementRef.current = onRunStatement;
     const statementRunButtons = onRunStatement !== undefined && dialect !== undefined;
@@ -175,6 +234,10 @@ const SqlEditorInternal = ({
     const refreshRunContextRef = useRef<(() => void) | null>(null);
     const dialectRef = useRef(dialect);
     dialectRef.current = dialect;
+    const diagnosticsRef = useRef(diagnostics);
+    diagnosticsRef.current = diagnostics;
+    const formatMetadataRef = useRef(formatMetadata);
+    formatMetadataRef.current = formatMetadata;
     // Keyed on the model's version id: cursor and selection events fire per
     // keystroke and per mouse move during a drag-select, and comparing version
     // ids skips even the O(n) getValue() that a text-keyed cache would need.
@@ -201,6 +264,121 @@ const SqlEditorInternal = ({
         }
         return lastSplitRef.current.statements;
     }, []);
+    const statementOutlineRef = useRef(statementOutline);
+    statementOutlineRef.current = statementOutline;
+    // The entries are read from the model's text at `versionId`: an entry is only
+    // trusted while the model is still at that version.
+    const [outline, setOutline] = useState<{
+        entries: StatementOutlineEntry[];
+        currentIndex: number;
+        versionId: number;
+        dialect: DialectInput;
+    } | null>(null);
+    const outlineRef = useRef(outline);
+    outlineRef.current = outline;
+    const readOutline = useCallback(
+        (editor: Parameters<OnMount>[0]) => {
+            const model = editor.getModel();
+            if (!model) return null;
+            const entries = buildStatementOutline(
+                model.getValue(),
+                getStatements(model),
+                dialectRef.current,
+            );
+            const position = editor.getPosition();
+            return {
+                entries,
+                currentIndex: findCurrentOutlineIndex(
+                    entries,
+                    position ? model.getOffsetAt(position) : 0,
+                ),
+                versionId: model.getVersionId(),
+                dialect: dialectRef.current,
+            };
+        },
+        [getStatements],
+    );
+    const toggleStatementOutline = useCallback(() => {
+        const editor = editorRef.current;
+        if (!editor || !statementOutlineRef.current) return;
+        setOutline(outlineRef.current ? null : readOutline(editor));
+    }, [readOutline]);
+    const toggleStatementOutlineRef = useRef(toggleStatementOutline);
+    toggleStatementOutlineRef.current = toggleStatementOutline;
+    const closeStatementOutline = useCallback(() => {
+        setOutline(null);
+        editorRef.current?.focus();
+    }, []);
+    const goToOutlineEntry = useCallback(
+        (entry: StatementOutlineEntry) => {
+            const editor = editorRef.current;
+            const model = editor?.getModel();
+            const shown = outlineRef.current;
+            if (!editor || !model || !shown) return;
+            let target: StatementOutlineEntry | undefined = entry;
+            if (model.getVersionId() !== shown.versionId || shown.dialect !== dialectRef.current) {
+                // The text or dialect changed since the list was built: never apply its offset.
+                const fresh = readOutline(editor);
+                setOutline(fresh);
+                // Follow the pick only when its text names one statement both before
+                // and after the edit. Otherwise the fresh list stays open for a new pick.
+                const sameText = (entries: readonly StatementOutlineEntry[]) =>
+                    entries.filter(({text}) => text === entry.text);
+                const after = sameText(fresh?.entries ?? []);
+                target =
+                    sameText(shown.entries).length === 1 && after.length === 1
+                        ? after[0]
+                        : undefined;
+            }
+            if (!target) return;
+            const position = model.getPositionAt(target.offset);
+            editor.setPosition(position);
+            editor.revealPositionInCenterIfOutsideViewport(position);
+            editor.focus();
+        },
+        [readOutline],
+    );
+    const outlineOpen = outline !== null;
+    // Keeps the open outline in step with the buffer: the list is rebuilt once
+    // typing settles or the dialect changes, and the current statement follows the caret.
+    useEffect(() => {
+        if (!outlineOpen || !mountedEditor) return;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const refresh = () => {
+            timer = null;
+            setOutline(readOutline(mountedEditor));
+        };
+        const schedule = () => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(refresh, STATEMENT_RUN_BUTTONS_DEBOUNCE_MS);
+        };
+        if (outlineRef.current && outlineRef.current.dialect !== dialect) schedule();
+        const disposables = [
+            mountedEditor.onDidChangeModelContent(schedule),
+            mountedEditor.onDidChangeModel(schedule),
+            mountedEditor.onDidChangeCursorSelection(() => {
+                const shown = outlineRef.current;
+                const model = mountedEditor.getModel();
+                const position = mountedEditor.getPosition();
+                if (!shown || !model || !position) return;
+                const currentIndex = findCurrentOutlineIndex(
+                    shown.entries,
+                    model.getOffsetAt(position),
+                );
+                if (currentIndex !== shown.currentIndex) setOutline({...shown, currentIndex});
+            }),
+        ];
+        return () => {
+            if (timer) clearTimeout(timer);
+            disposables.forEach((disposable) => disposable.dispose());
+        };
+    }, [outlineOpen, mountedEditor, readOutline, dialect]);
+    // When this editor stops being the active one its outline goes away.
+    useEffect(() => {
+        if (!statementOutline) return;
+        return () => setOutline(null);
+    }, [statementOutline]);
+
     const editorTheme = useEditorTheme();
     const {settings, updateSetting} = useSettings();
     const {matchesShortcut} = useKeybindings();
@@ -220,6 +398,8 @@ const SqlEditorInternal = ({
     useMonacoVimMode(mountedEditor, vimStatusNode, vimEnabled, isRunShortcut);
 
     // Read from the zoom shortcuts, so they always step from the saved size.
+    const settingsRef = useRef(settings);
+    settingsRef.current = settings;
     const editorFontSizeRef = useRef(settings.editorFontSize);
     editorFontSizeRef.current = settings.editorFontSize;
     const updateSettingRef = useRef(updateSetting);
@@ -235,6 +415,8 @@ const SqlEditorInternal = ({
             pendingChangeRef.current = null;
             foldPreviewRef.current?.dispose();
             foldPreviewRef.current = null;
+            bookmarksRef.current?.dispose();
+            bookmarksRef.current = null;
             for (const listener of cursorStatusListenersRef.current) listener.dispose();
             cursorStatusListenersRef.current = [];
             editorRef.current?.dispose();
@@ -461,6 +643,20 @@ const SqlEditorInternal = ({
             );
         }
 
+        if (bookmarks) {
+            bookmarksRef.current = installSqlEditorBookmarks(
+                editor,
+                monaco,
+                {
+                    toggle: t('editor.bookmarks.toggle'),
+                    next: t('editor.bookmarks.next'),
+                    previous: t('editor.bookmarks.previous'),
+                    clear: t('editor.bookmarks.clear'),
+                },
+                editorKey,
+            );
+        }
+
         if (typeof document !== 'undefined' && document.fonts) {
             document.fonts.ready.then(() => monaco.editor.remeasureFonts());
         }
@@ -496,6 +692,16 @@ const SqlEditorInternal = ({
                 ed.focus();
             },
         });
+
+        if (statementOutline !== undefined) {
+            editor.addAction({
+                id: 'tabularis.toggleStatementOutline',
+                label: t('editor.statementOutline.toggle'),
+                contextMenuGroupId: 'navigation',
+                contextMenuOrder: 1.5,
+                run: () => toggleStatementOutlineRef.current(),
+            });
+        }
 
         // Register custom Cut/Copy/Paste actions using the Tauri clipboard API.
         // Monaco's built-ins rely on document.execCommand, which silently fails
@@ -567,27 +773,123 @@ const SqlEditorInternal = ({
             contextMenuGroupId: '1_modification',
             contextMenuOrder: 1.5,
             keybindings: [monaco.KeyMod.Shift | monaco.KeyMod.Alt | monaco.KeyCode.KeyF],
-            run: (ed) => {
+            run: async (ed) => {
                 const model = ed.getModel();
                 if (!model) return;
 
                 const selection = ed.getSelection();
                 const hasSelection = selection && !selection.isEmpty();
                 const sqlDialect = dialectRef.current;
-                const formatOptions = {
-                    keywordCase: settings.formatterKeywordCase ?? ('upper' as const),
-                    indentStyle: settings.formatterIndentStyle ?? ('standard' as const),
-                    tabWidth: settings.formatterTabWidth ?? 2,
-                    useTabs: settings.formatterUseTabs ?? false,
-                    functionCase: settings.formatterFunctionCase ?? ('preserve' as const),
-                    linesBetweenQueries: settings.formatterLinesBetweenQueries ?? 1,
-                    denseOperators: settings.formatterDenseOperators ?? false,
+                const currentSettings = settingsRef.current;
+                const activePreset = isSqlFormatPresetId(currentSettings.formatterPreset)
+                    ? currentSettings.formatterPreset
+                    : DEFAULT_SQL_FORMAT_PRESET;
+                const postActions = {
+                    insertSemicolons: currentSettings.formatterInsertSemicolons === true,
+                    qualifyIdentifiers: currentSettings.formatterQualifyIdentifiers === true,
+                    expandStar: currentSettings.formatterExpandStar === true,
+                };
+                const fullText = model.getValue();
+                const selectedText = hasSelection ? model.getValueInRange(selection) : null;
+                const targetSql = selectedText ?? fullText;
+                const initialVersionId = model.getVersionId();
+                const metadataSourceAtStart = formatMetadataRef.current ?? diagnosticsRef.current;
+                const capabilitiesAtStart = formatMetadataRef.current?.capabilities ?? null;
+                const contextKeyAtStart = metadataSourceAtStart?.contextKey;
+                const enclosingCtes = hasSelection
+                    ? extractCteNamesAtOffset(
+                          fullText,
+                          model.getOffsetAt(selection.getStartPosition()),
+                          sqlDialect,
+                          capabilitiesAtStart,
+                      )
+                    : [];
+
+                let formatContext: SqlFormatContext | undefined =
+                    enclosingCtes.length > 0 || capabilitiesAtStart
+                        ? {
+                              ...(capabilitiesAtStart ? {capabilities: capabilitiesAtStart} : {}),
+                              ...(enclosingCtes.length > 0 ? {excludedCtes: enclosingCtes} : {}),
+                          }
+                        : undefined;
+                if (
+                    metadataSourceAtStart?.resolveRelation &&
+                    (postActions.expandStar || postActions.qualifyIdentifiers)
+                ) {
+                    const tableNames = extractSimpleFromTableNames(
+                        targetSql,
+                        sqlDialect,
+                        enclosingCtes,
+                        capabilitiesAtStart,
+                    ).slice(0, 10);
+                    if (tableNames.length > 0) {
+                        const tableColumns: Record<string, string[]> = {};
+                        const results = await Promise.allSettled(
+                            tableNames.map(async (name) => ({
+                                name,
+                                lookup: await metadataSourceAtStart.resolveRelation({name}),
+                            })),
+                        );
+                        for (const res of results) {
+                            if (
+                                res.status === 'fulfilled' &&
+                                res.value.lookup.status === 'found' &&
+                                res.value.lookup.columns.length > 0
+                            ) {
+                                tableColumns[res.value.name] = [...res.value.lookup.columns];
+                            }
+                        }
+
+                        const currentMetadataSource =
+                            formatMetadataRef.current ?? diagnosticsRef.current;
+                        if (
+                            model.isDisposed() ||
+                            model.getVersionId() !== initialVersionId ||
+                            currentMetadataSource?.contextKey !== contextKeyAtStart
+                        ) {
+                            return;
+                        }
+                        if (Object.keys(tableColumns).length > 0) {
+                            formatContext = {
+                                ...formatContext,
+                                tableColumns,
+                            };
+                        }
+                    }
+                }
+
+                const insertSemicolons =
+                    postActions.insertSemicolons &&
+                    (!hasSelection ||
+                        shouldInsertSemicolonsForSelection(
+                            fullText,
+                            model.getOffsetAt(selection.getStartPosition()),
+                            model.getOffsetAt(selection.getEndPosition()),
+                            sqlDialect,
+                        ));
+
+                const styleConfig = {
+                    preset: activePreset,
+                    overrides: {
+                        keywordCase: currentSettings.formatterKeywordCase ?? undefined,
+                        indentStyle: currentSettings.formatterIndentStyle ?? undefined,
+                        tabWidth: currentSettings.formatterTabWidth ?? undefined,
+                        useTabs: currentSettings.formatterUseTabs ?? undefined,
+                        functionCase: currentSettings.formatterFunctionCase ?? undefined,
+                        linesBetweenQueries:
+                            currentSettings.formatterLinesBetweenQueries ?? undefined,
+                        denseOperators: currentSettings.formatterDenseOperators ?? undefined,
+                    },
+                    postActions: {
+                        ...postActions,
+                        insertSemicolons,
+                    },
+                    context: formatContext,
                 };
 
-                if (hasSelection) {
+                if (hasSelection && selectedText !== null) {
                     // Format only the selected text
-                    const selectedText = model.getValueInRange(selection);
-                    const formatted = formatSql(selectedText, sqlDialect, formatOptions);
+                    const formatted = formatSqlWithStyle(selectedText, sqlDialect, styleConfig);
                     if (formatted !== selectedText) {
                         ed.executeEdits('formatSql', [
                             {
@@ -600,8 +902,7 @@ const SqlEditorInternal = ({
                     }
                 } else {
                     // Format the entire document
-                    const fullText = model.getValue();
-                    const formatted = formatSql(fullText, sqlDialect, formatOptions);
+                    const formatted = formatSqlWithStyle(fullText, sqlDialect, styleConfig);
                     if (formatted !== fullText) {
                         const fullRange = model.getFullModelRange();
                         const position = ed.getPosition();
@@ -749,6 +1050,41 @@ const SqlEditorInternal = ({
                 return;
             }
 
+            const runStatementAndAdvance = onRunStatementAndAdvanceRef.current;
+            if (
+                runStatementAndAdvance &&
+                matchesShortcutRef.current(e.browserEvent, 'run_statement_and_advance')
+            ) {
+                e.preventDefault();
+                e.stopPropagation();
+                runStatementAndAdvance();
+                return;
+            }
+
+            if (
+                statementOutlineRef.current &&
+                matchesShortcutRef.current(e.browserEvent, 'toggle_statement_outline')
+            ) {
+                e.preventDefault();
+                e.stopPropagation();
+                toggleStatementOutlineRef.current();
+                return;
+            }
+
+            // AltGr reaches the browser as Ctrl+Alt on Windows: leave it to type its character.
+            if (bookmarksRef.current && !e.browserEvent.getModifierState?.('AltGraph')) {
+                const command = (Object.keys(SQL_BOOKMARK_SHORTCUTS) as SqlBookmarkCommand[]).find(
+                    (key) =>
+                        matchesShortcutRef.current(e.browserEvent, SQL_BOOKMARK_SHORTCUTS[key]),
+                );
+                if (command) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    editor.trigger('keyboard', SQL_BOOKMARK_ACTIONS[command], null);
+                    return;
+                }
+            }
+
             const zoom = getEditorZoomAction(e.browserEvent, matchesShortcutRef.current);
             if (zoom) {
                 e.preventDefault();
@@ -871,7 +1207,7 @@ const SqlEditorInternal = ({
     const monacoElement = (
         <MonacoEditor
             // With the indicator, the wrapper below takes the height instead.
-            height={cursorStatus || vimEnabled ? '100%' : height}
+            height={cursorStatus || vimEnabled || statementOutline !== undefined ? '100%' : height}
             defaultLanguage="sql"
             theme={getMonacoThemeId(editorTheme.id)}
             defaultValue={initialValue}
@@ -925,7 +1261,7 @@ const SqlEditorInternal = ({
         />
     );
 
-    if (!cursorStatus && !vimEnabled) return monacoElement;
+    if (!cursorStatus && !vimEnabled && statementOutline === undefined) return monacoElement;
 
     return (
         <div className="flex min-h-0 w-full flex-col" style={{height}}>
@@ -933,6 +1269,14 @@ const SqlEditorInternal = ({
                 {monacoElement}
                 {cursorStatus && editorCursorStatus && (
                     <SqlEditorCursorStatus status={editorCursorStatus} />
+                )}
+                {statementOutline && outline && (
+                    <SqlStatementOutline
+                        entries={outline.entries}
+                        currentIndex={outline.currentIndex}
+                        onSelect={goToOutlineEntry}
+                        onClose={closeStatementOutline}
+                    />
                 )}
             </div>
             {vimEnabled && (

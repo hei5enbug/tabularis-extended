@@ -280,7 +280,11 @@ async fn 관찰되지_않은_외부_설정은_같은_version의_갱신과_삭제
     let mut raw: Value =
         serde_json::from_slice(&std::fs::read(harness.connections.path()).unwrap()).unwrap();
     raw["connections"][0]["params"]["host"] = json!("external.example");
-    std::fs::write(harness.connections.path(), serde_json::to_vec(&raw).unwrap()).unwrap();
+    std::fs::write(
+        harness.connections.path(),
+        serde_json::to_vec(&raw).unwrap(),
+    )
+    .unwrap();
     let bytes = std::fs::read(harness.connections.path()).unwrap();
     // when
     let actual = stale_changes(&harness.connections, saved.version).await;
@@ -416,6 +420,36 @@ async fn 읽기_전용_연결은_gui와_mcp_쓰기를_모두_막는다() {
     }
     // then
     assert_eq!(actual, [true, true, false, false]);
+}
+
+#[tokio::test]
+async fn mcp에서_숨긴_연결은_mcp에만_없는_연결로_답한다() {
+    // given
+    let harness = Harness::new().await;
+    persistence::service_write_atomic(
+        &harness.directory.0.join("config.json"),
+        &serde_json::to_vec(&json!({"mcpDisabledConnections":["fixture"]})).unwrap(),
+    )
+    .unwrap();
+    let mut list = request(Operation::ConnectionList, json!({}));
+    list.connection_id = None;
+    let test = request(Operation::ConnectionTest, json!({}));
+    // when
+    let mut actual = Vec::new();
+    for transport in [CallerTransport::Gui, CallerTransport::Mcp] {
+        let caller = caller(transport);
+        let listed = harness.runtime.call_validated(&list, &caller).await;
+        let tested = harness.runtime.call_validated(&test, &caller).await;
+        actual.push((
+            listed.data["connections"].as_array().unwrap().len(),
+            tested.error.map(|error| error.code),
+        ));
+    }
+    // then
+    assert_eq!(
+        actual,
+        [(1, None), (0, Some(ErrorCode::ConnectionNotFound))]
+    );
 }
 
 #[tokio::test]

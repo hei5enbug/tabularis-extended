@@ -7,12 +7,12 @@ mod isolation;
 
 pub use access::ProfileAccess;
 pub use approvals::ServiceApprovals;
-pub use connections::{ConnectionObservation, ProfileConnections};
 #[cfg(test)]
 pub use connections::checked_params_for_tests;
+pub use connections::{ConnectionObservation, ProfileConnections};
 pub use expander::{
-    restore_saved_secrets, HeadlessParamExpander, KeychainSecrets,
-    NoopParamExpander, ProfileConnectionResolver, SavedSecrets, ServiceParamExpander,
+    restore_saved_secrets, HeadlessParamExpander, KeychainSecrets, NoopParamExpander,
+    ProfileConnectionResolver, SavedSecrets, ServiceParamExpander,
 };
 pub use history::{HistoryRecord, Phase, QueryHistory};
 pub use isolation::{checked_isolation_paths, read_isolation_paths, IsolationPaths};

@@ -5,7 +5,7 @@ use crate::{
     services::{
         backend::SavedConnection,
         contracts::ErrorCode,
-        error::{failure, ServiceResult},
+        error::{failure, refusal, ServiceResult, SHARED_OUTSIDE_APP},
     },
 };
 use async_trait::async_trait;
@@ -120,6 +120,24 @@ impl HeadlessParamExpander {
     pub fn new(profile: PathBuf) -> Self {
         Self { profile }
     }
+
+    /// Only the app can unlock the source of a managed connection, so nothing
+    /// here may try to connect without those credentials.
+    async fn refuse_managed(&self, connection_id: &str) -> ServiceResult<()> {
+        let path = self.profile.join("connections.json");
+        let id = connection_id.to_owned();
+        let managed = tokio::task::spawn_blocking(move || {
+            crate::persistence::load_connections_file(&path)
+                .map(|file| crate::managed::connection_manager(&file, &id).is_some())
+        })
+        .await
+        .map_err(|_| failure(ErrorCode::ResourceLimit))?
+        .map_err(|_| failure(ErrorCode::AuthRequired))?;
+        if managed {
+            return Err(refusal(ErrorCode::AuthRequired, SHARED_OUTSIDE_APP));
+        }
+        Ok(())
+    }
 }
 #[async_trait]
 impl ServiceParamExpander for HeadlessParamExpander {
@@ -128,6 +146,7 @@ impl ServiceParamExpander for HeadlessParamExpander {
         params: &ConnectionParams,
         connection_id: &str,
     ) -> ServiceResult<ConnectionParams> {
+        self.refuse_managed(connection_id).await?;
         let params = crate::mcp::expand_ssh_params_for_mcp_in(&self.profile, params)
             .await
             .map_err(|_| failure(ErrorCode::AuthRequired))?;

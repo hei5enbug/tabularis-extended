@@ -570,4 +570,15 @@ mod take_for_prompt_tests {
             None
         );
     }
+
+    #[test]
+    fn variable_in_key_path_matches_the_expanded_prompt() {
+        let home = crate::path_vars::expand("~");
+        let mut stored = secrets(None, Some("key-secret"), Some("$HOME/.ssh/id_ed25519"));
+        let prompt = format!("Enter passphrase for key '{home}/.ssh/id_ed25519': ");
+        assert_eq!(
+            stored.take_for_prompt(&prompt).as_deref(),
+            Some("key-secret")
+        );
+    }
 }

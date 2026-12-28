@@ -1,13 +1,16 @@
 //! The five legacy tools against what the legacy server answered before the
 //! service transport replaced its loop. `golden/legacy_head.jsonl` holds the
 //! wire answers the previous server wrote for `golden/legacy_requests.jsonl`
-//! over a fixed SQLite fixture; `{DB}` stands for the fixture's path.
+//! over a fixed SQLite fixture; `{DB}` stands for the fixture's path. Fields
+//! upstream has added since, such as an index's `is_partial`, are recorded too.
 
 use super::*;
 use crate::drivers::sqlite;
 use sqlx::{ConnectOptions, Executor};
 
 const HEAD: &str = include_str!("golden/legacy_head.jsonl");
+/// Tools the recorded server had; the ones added since follow them.
+const LEGACY_TOOL_COUNT: usize = 5;
 const REQUESTS: &str = include_str!("golden/legacy_requests.jsonl");
 
 struct Fixture {
@@ -95,8 +98,13 @@ fn 구형_도구_스키마는_새_선택_인자를_뺀_나머지가_이전_서�
         }
         if name == "run_query" {
             assert!(properties.remove("schema").is_some());
+            assert!(properties.remove("page_size").is_some());
         }
     }
+    tools["tools"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(LEGACY_TOOL_COUNT);
     // then
     assert_eq!(
         names,
@@ -105,7 +113,9 @@ fn 구형_도구_스키마는_새_선택_인자를_뺀_나머지가_이전_서�
             "list_databases",
             "list_tables",
             "describe_table",
-            "run_query"
+            "run_query",
+            result_pages::FETCH_TOOL,
+            result_pages::CLOSE_TOOL
         ]
     );
     assert_eq!(wire(json!(1), tools), expected);
@@ -130,7 +140,9 @@ fn 새_선택_인자는_모두_선택이며_필수_목록을_바꾸지_않는다
             json!(["connection_id"]),
             json!(["connection_id"]),
             json!(["connection_id", "table_name"]),
-            json!(["connection_id", "query"])
+            json!(["connection_id", "query"]),
+            json!(["handle", "page"]),
+            json!(["handle"])
         ]
     );
 }

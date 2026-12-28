@@ -414,9 +414,13 @@ impl DatabaseDriver for MockDriver {
                     }
                 },
                 "catalog.describe" => match self.state.columns.load(Ordering::SeqCst) {
-                    _ if self.state.described.lock().unwrap().is_some() => {
-                        self.state.described.lock().unwrap().clone().unwrap_or_default()
-                    }
+                    _ if self.state.described.lock().unwrap().is_some() => self
+                        .state
+                        .described
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_default(),
                     0 => {
                         json!({"columns":[{"name":"b","native_type":"text","is_primary_key":true,"primary_key_position":2},{"name":"a","native_type":"int4","is_primary_key":true,"primary_key_position":1},{"name":"payload","native_type":"jsonb"}]})
                     }
@@ -504,6 +508,36 @@ pub(crate) struct Harness {
     pub state: Arc<DriverState>,
     pub secrets: Arc<SyntheticSecrets>,
 }
+/// A networked SQL driver with schemas, the shape most service tests need.
+fn network_sql_manifest() -> PluginManifest {
+    serde_json::from_value(json!({
+        "id": "network-sql",
+        "name": "Network SQL",
+        "version": "1.0.0",
+        "description": "Test driver",
+        "default_port": 5432,
+        "default_username": "postgres",
+        "engine": "postgres",
+        "capabilities": {
+            "schemas": true,
+            "views": true,
+            "materialized_views": true,
+            "routines": true,
+            "file_based": false,
+            "folder_based": false,
+            "identifier_quote": "\"",
+            "alter_primary_key": true,
+            "manage_tables": true,
+            "explain": true,
+            "read_only_queries": true,
+            "query_timeout": true,
+            "triggers": true,
+            "supports_ssl": true,
+            "sql_dialect": "postgres"
+        }
+    }))
+    .unwrap()
+}
 impl Harness {
     pub async fn new() -> Self {
         Self::with_manifest(|_| {}).await
@@ -514,9 +548,7 @@ impl Harness {
         let directory = Directory::new();
         let state = Arc::new(DriverState::default());
         let secrets = Arc::new(SyntheticSecrets::default());
-        let mut manifest = crate::drivers::postgres::PostgresDriver::new()
-            .manifest()
-            .clone();
+        let mut manifest = network_sql_manifest();
         manifest.id = format!("native-{}", uuid::Uuid::new_v4());
         edit(&mut manifest);
         let driver_id = manifest.id.clone();

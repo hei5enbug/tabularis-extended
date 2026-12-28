@@ -507,7 +507,11 @@ fn 작업_목록_조회와_작업_종료가_동시에_반복돼도_교착하지_
             std::thread::spawn(move || {
                 let mut held = Vec::new();
                 for _ in 0..3000 {
-                    held.push(manager.queue(&query("SELECT 1"), &caller(), false, true).unwrap());
+                    held.push(
+                        manager
+                            .queue(&query("SELECT 1"), &caller(), false, true)
+                            .unwrap(),
+                    );
                     if held.len() >= 8 {
                         held.clear();
                     }

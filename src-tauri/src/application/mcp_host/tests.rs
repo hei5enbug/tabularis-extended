@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn antigravity_uses_global_gemini_config() {
+    let clients = get_all_clients();
+    let client = clients.iter().find(|c| c.id == "antigravity").unwrap();
+    let base = BaseDirs::new().unwrap();
+    assert_eq!(
+        client.config_path,
+        Some(base.home_dir().join(".gemini/config/mcp_config.json"))
+    );
+}
+
+#[test]
 fn lists_codex_as_command_client() {
     let clients = get_all_clients();
     let codex = clients
@@ -27,7 +38,7 @@ fn builds_codex_manual_command() {
             "/Applications/Tabularis Extended.app/tabularis-extended"
         )
         .as_deref(),
-        Some("codex mcp add tabularis-extended -- /Applications/Tabularis Extended.app/tabularis-extended --mcp")
+        Some("codex mcp add tabularis-extended -- '/Applications/Tabularis Extended.app/tabularis-extended' --mcp")
     );
 }
 
@@ -40,8 +51,34 @@ fn builds_claude_code_manual_command() {
         )
         .as_deref(),
         Some(
-            "claude mcp add --scope user tabularis-extended /Applications/Tabularis Extended.app/tabularis-extended -- --mcp"
+            "claude mcp add --scope user tabularis-extended '/Applications/Tabularis Extended.app/tabularis-extended' -- --mcp"
         )
+    );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn unix_manual_command_quotes_executable_for_both_clients() {
+    for client_id in ["codex", "claude_code"] {
+        for executable in [
+            "/Applications/My App/tabularis",
+            "/Applications/Bob's App/tabularis",
+        ] {
+            let (program, args) = build_command_client_invocation(client_id, executable).unwrap();
+            let mut expected = vec![program];
+            expected.extend(args);
+            let command = build_manual_command(client_id, executable).unwrap();
+            assert_eq!(shlex::split(&command), Some(expected), "{command}");
+        }
+    }
+}
+
+#[test]
+fn windows_manual_command_quotes_paths_with_spaces_without_touching_backslashes() {
+    let executable = r"C:\Program Files\Tabularis\tabularis.exe";
+    assert_eq!(
+        quote_manual_arg(executable, true).as_deref(),
+        Some(r#""C:\Program Files\Tabularis\tabularis.exe""#)
     );
 }
 
@@ -59,7 +96,91 @@ args = ["--mcp"]
     )
     .unwrap();
 
-    assert!(is_command_client_installed(&config_path));
+    assert!(is_client_installed("codex", &config_path));
+}
+
+#[test]
+fn detects_codex_single_quoted_and_inline_tables() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.toml");
+
+    for config in [
+        "[mcp_servers.'tabularis-extended']\ncommand = \"/app/tabularis\"",
+        "mcp_servers = { tabularis-extended = { command = \"/app/tabularis\" } }",
+    ] {
+        fs::write(&config_path, config).unwrap();
+        assert!(is_client_installed("codex", &config_path), "{config}");
+    }
+}
+
+#[test]
+fn ignores_codex_comments_unrelated_strings_and_non_tables() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.toml");
+
+    for config in [
+        "# [mcp_servers.tabularis-extended]\n[mcp_servers]\nother = 'tabularis'",
+        "[mcp_servers]\ntabularis-extended = \"/app/tabularis\"",
+        "[mcp_servers]\ntabularis-extended = [\"tabularis\"]",
+        "[mcp_servers.tabularis-extended",
+    ] {
+        fs::write(&config_path, config).unwrap();
+        assert!(!is_client_installed("codex", &config_path), "{config}");
+    }
+}
+
+#[test]
+fn detects_json_clients_only_at_top_level() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+
+    for client_id in ["claude", "claude_code", "cursor", "windsurf", "antigravity"] {
+        fs::write(
+            &config_path,
+            r#"{"mcpServers": {"tabularis-extended": {}}}"#,
+        )
+        .unwrap();
+        assert!(is_client_installed(client_id, &config_path), "{client_id}");
+
+        // Nested entries such as Claude Code project-scoped mcpServers must be ignored.
+        fs::write(
+            &config_path,
+            r#"{"projects": {"/tmp/project": {"mcpServers": {"tabularis-extended": {}}}}}"#,
+        )
+        .unwrap();
+        assert!(!is_client_installed(client_id, &config_path), "{client_id}");
+    }
+}
+
+#[test]
+fn rejects_json_comments_strings_non_objects_and_malformed_configs() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("config.json");
+
+    for config in [
+        r#"{"note": "tabularis", "mcpServers": {"other": {}}}"#,
+        r#"{"mcpServers": {"tabularis-extended": "enabled"}}"#,
+        r#"{"mcpServers": {"tabularis-extended": null}}"#,
+        r#"{"mcpServers": []}"#,
+        "[]",
+        "// comment\n{\"mcpServers\": {\"tabularis-extended\": {}}}",
+        r#"{"mcpServers": {"tabularis-extended": {}}"#,
+    ] {
+        fs::write(&config_path, config).unwrap();
+        assert!(
+            !is_client_installed("claude_code", &config_path),
+            "{config}"
+        );
+    }
+}
+
+#[test]
+fn missing_config_files_are_not_installed() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let missing_path = temp_dir.path().join("missing");
+
+    assert!(!is_client_installed("codex", &missing_path));
+    assert!(!is_client_installed("claude_code", &missing_path));
 }
 
 #[test]
@@ -98,9 +219,9 @@ fn official_entries_do_not_count_as_the_fork_being_installed() {
     )
     .unwrap();
 
-    assert!(!is_command_client_installed(&toml));
-    assert!(!is_command_client_installed(&json));
-    assert!(!is_tabularis_in_mcp_servers(&json));
+    assert!(!is_client_installed("codex", &toml));
+    assert!(!is_client_installed("claude_code", &json));
+    assert!(!is_client_installed("cursor", &json));
 }
 
 #[test]
@@ -119,7 +240,7 @@ fn install_keeps_an_existing_official_entry_and_adds_the_fork_key() {
     )
     .unwrap();
 
-    write_server_entry(&path, "/fork/tabularis-extended").unwrap();
+    write_file_client_config(&path, "/fork/tabularis-extended").unwrap();
 
     let after: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(
@@ -132,23 +253,81 @@ fn install_keeps_an_existing_official_entry_and_adds_the_fork_key() {
         after["mcpServers"][MCP_SERVER_KEY],
         json!({"command": "/fork/tabularis-extended", "args": ["--mcp"]})
     );
-    assert!(is_tabularis_in_mcp_servers(&path));
+    assert!(is_client_installed("cursor", &path));
 }
 
 #[test]
-fn install_creates_a_missing_config_and_refuses_invalid_ones() {
+fn file_install_rejects_invalid_configs_without_modifying_files() {
     let temp_dir = tempfile::tempdir().unwrap();
-    let fresh = temp_dir.path().join("fresh.json");
-    write_server_entry(&fresh, "/fork/tabularis-extended").unwrap();
-    let written: Value = serde_json::from_str(&fs::read_to_string(&fresh).unwrap()).unwrap();
-    assert_eq!(
-        written["mcpServers"][MCP_SERVER_KEY]["args"],
-        json!(["--mcp"])
-    );
-    assert!(written["mcpServers"].get("tabularis").is_none());
+    let config_path = temp_dir.path().join("mcp.json");
+    let invalid_configs = [
+        r#"{"mcpServers": {},}"#,
+        "",
+        "[]",
+        r#"{"mcpServers": null}"#,
+        r#"{"mcpServers": []}"#,
+    ];
 
-    let broken = temp_dir.path().join("broken.json");
-    fs::write(&broken, "{not json").unwrap();
-    assert!(write_server_entry(&broken, "/fork/tabularis-extended").is_err());
-    assert_eq!(fs::read_to_string(&broken).unwrap(), "{not json");
+    for original in invalid_configs {
+        fs::write(&config_path, original).unwrap();
+
+        let error = write_file_client_config(&config_path, "/app/tabularis")
+            .expect_err("invalid configs must be rejected");
+
+        assert!(
+            error.contains(&config_path.display().to_string()),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&config_path).unwrap(), original);
+    }
+}
+
+#[test]
+fn file_install_merges_config_and_updates_tabularis_entry() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("mcp.json");
+    fs::write(
+        &config_path,
+        json!({
+            "theme": "dark",
+            "mcpServers": {
+                "other": {"command": "other"},
+                "tabularis-extended": {"command": "/old/tabularis", "args": []}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    write_file_client_config(&config_path, "/app/tabularis").unwrap();
+
+    let config: Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        config,
+        json!({
+            "theme": "dark",
+            "mcpServers": {
+                "other": {"command": "other"},
+                "tabularis-extended": {"command": "/app/tabularis", "args": ["--mcp"]}
+            }
+        })
+    );
+}
+
+#[test]
+fn file_install_creates_missing_config_and_parent_directories() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("nested").join("mcp.json");
+
+    write_file_client_config(&config_path, "/app/tabularis").unwrap();
+
+    let config: Value = serde_json::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+    assert_eq!(
+        config,
+        json!({
+            "mcpServers": {
+                "tabularis-extended": {"command": "/app/tabularis", "args": ["--mcp"]}
+            }
+        })
+    );
 }

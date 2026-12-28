@@ -1,6 +1,6 @@
-# Tabularis Extended 0.35.0+extended.1
+# Tabularis Extended 0.38.0+extended.1
 
-Tabularis Extended is a personal fork of Tabularis 0.35.0. It runs beside the official app and gives its MCP
+Tabularis Extended is a personal fork of Tabularis 0.38.0. It runs beside the official app and gives its MCP
 server the database features that coding agents expect from a database IDE.
 
 ## Coexistence with the official app
@@ -43,7 +43,7 @@ feature is not copied.
 
 Plugin UIs run in the upstream sandbox frame. Spatial and Cosmos DB for NoSQL run in the main window instead,
 because they need host hooks, assets, and workers that the sandbox does not offer. The sandbox offers guest API
-`0.4.2`. It loads UIs that declare API `0.4.0` to `0.4.2`, `0.1.0`, `0.1.1`, or none, and refuses any other version.
+`0.4.3`. It loads UIs that declare API `0.4.0` to `0.4.3`, `0.1.0`, `0.1.1`, or none, and refuses any other version.
 
 Spatial finds the schema that holds the PostGIS extension, so PostGIS installed outside `public` also works.
 
@@ -54,9 +54,27 @@ A SQL Server Plus connection without `auth_mode` uses SQL password authenticatio
 when `integrated_auth` is on. The host then sends the saved keychain password, the same way it does for an
 explicit `sql_password`.
 
+## PostgreSQL connections
+
+Tabularis 0.38.0 has no built-in PostgreSQL driver. A saved connection on the old `postgres` driver moves to a
+plugin when the app or the MCP server starts, and cannot move back:
+
+| Installed driver | Where the connection moves |
+|---|---|
+| A verified and running PostgreSQL Plus | `postgresql-plus` |
+| Only the official plugin, `1.0.0-rc.16` or later | `postgresql` |
+| Neither | It waits. The app installs the official plugin from the registry and then moves the connection |
+
+To stop that automatic install, set the environment variable `TABULARIS_DISABLE_PLUGIN_AUTO_INSTALL=1`.
+
+## Team share
+
+A connection in the team share keeps its credentials in the shared vault, not in the keychain. PostgreSQL Plus and
+SQL Server Plus use them in the app after the vault is unlocked. The MCP server cannot unlock the vault.
+
 ## MCP server
 
-`tabularis-extended --mcp` serves 58 tools: the five legacy tools and 53 service tools. The service tools cover
+`tabularis-extended --mcp` serves 60 tools: the seven upstream tools and 53 service tools. The service tools cover
 connections, the catalog, queries and stored results, single-row and document writes, sessions, jobs, spatial
 features and saved maps, Entra sign-in, and server activity.
 
@@ -98,6 +116,8 @@ features and saved maps, Entra sign-in, and server activity.
 
 ## Write policy
 
+- A connection turned off for MCP in the app settings answers like one that does not exist, for the upstream tools
+  and the service tools alike.
 - Read-only mode (`mcp_readonly_default`, `mcp_readonly_connections`) and the approval mode (`mcp_approval_mode`)
   apply to both `run_query` and the service tools.
 - A saved connection marked read-only refuses every write, including one from the app. A connection's own MCP

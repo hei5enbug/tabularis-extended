@@ -633,7 +633,10 @@ impl DriverBackend for TestDriver {
         _finish: SessionFinish,
         context: DriverContext,
     ) -> ServiceResult<()> {
-        self.finish_read_only.lock().unwrap().push(context.read_only);
+        self.finish_read_only
+            .lock()
+            .unwrap()
+            .push(context.read_only);
         if self.rollback_failure.load(Ordering::SeqCst) {
             return Err(failure(ErrorCode::OutcomeUnknown));
         }

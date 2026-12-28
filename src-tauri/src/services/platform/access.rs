@@ -66,6 +66,12 @@ impl AccessBackend for ProfileAccess {
             return Err(failure(ErrorCode::PermissionDenied));
         }
         let config = self.config()?;
+        // A connection hidden from MCP answers like one that does not exist.
+        if caller.transport == CallerTransport::Mcp
+            && !crate::config::is_connection_mcp_enabled(&config, &connection.id)
+        {
+            return Err(failure(ErrorCode::ConnectionNotFound));
+        }
         let mut connections = config.mcp_readonly_connections.clone().unwrap_or_default();
         connections.sort();
         connections.dedup();

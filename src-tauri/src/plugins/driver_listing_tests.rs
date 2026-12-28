@@ -52,7 +52,13 @@ fn builtin_manifests_match_the_registry_constant() {
 #[test]
 fn listing_reads_manifests_without_running_or_writing_anything() {
     let root = tempfile::tempdir().unwrap();
-    plugin(root.path(), "postgresql", "postgresql", "PostgreSQL", "0.9.1");
+    plugin(
+        root.path(),
+        "postgresql",
+        "postgresql",
+        "PostgreSQL",
+        "0.9.1",
+    );
     plugin(root.path(), "sqlserver", "sqlserver", "SQL Server", "1.2.0");
     let before = snapshot(root.path());
 
@@ -64,7 +70,11 @@ fn listing_reads_manifests_without_running_or_writing_anything() {
     );
     let postgresql = listing.iter().find(|d| d.id == "postgresql").unwrap();
     assert_eq!(
-        (postgresql.name.as_str(), postgresql.version.as_str(), postgresql.is_builtin),
+        (
+            postgresql.name.as_str(),
+            postgresql.version.as_str(),
+            postgresql.is_builtin
+        ),
         ("PostgreSQL", "0.9.1", false)
     );
     assert!(listing
@@ -91,7 +101,13 @@ fn listing_without_plugins_has_only_mysql_and_sqlite_and_creates_nothing() {
 #[test]
 fn listing_honors_the_enabled_plugin_preference() {
     let root = tempfile::tempdir().unwrap();
-    plugin(root.path(), "postgresql", "postgresql", "PostgreSQL", "0.9.1");
+    plugin(
+        root.path(),
+        "postgresql",
+        "postgresql",
+        "PostgreSQL",
+        "0.9.1",
+    );
     plugin(root.path(), "sqlserver", "sqlserver", "SQL Server", "1.2.0");
 
     let enabled = vec!["sqlserver".to_string()];
@@ -116,8 +132,7 @@ fn listing_omits_a_plugin_that_claims_a_builtin_id() {
 #[test]
 fn listing_json_is_an_array_of_id_name_version_and_builtin_flag() {
     let root = tempfile::tempdir().unwrap();
-    let json =
-        serde_json::to_value(list_driver_manifests(root.path(), None)).unwrap();
+    let json = serde_json::to_value(list_driver_manifests(root.path(), None)).unwrap();
     assert_eq!(json[0]["id"], "mysql");
     assert_eq!(json[0]["is_builtin"], true);
     assert_eq!(json[0].as_object().unwrap().len(), 4);

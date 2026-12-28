@@ -1,9 +1,9 @@
 use super::{
     super::{
+        auth::REFRESH_MARGIN_MS,
         backend::{ConnectionBackend, SessionFinish},
         contracts::*,
         credentials::{Secret, SecretSlot, SecretStore},
-        auth::REFRESH_MARGIN_MS,
         jobs::JobManager,
         results::ResultStore,
         runtime::{ServiceRuntime, AUTH_REFRESH_LEAD_MS},

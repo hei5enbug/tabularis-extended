@@ -1587,7 +1587,10 @@ impl ServiceRuntime {
                 return error_response(&request, error);
             }
         };
-        let mut lease = match self.jobs.queue_as(&request, &caller, false, false, internal) {
+        let mut lease = match self
+            .jobs
+            .queue_as(&request, &caller, false, false, internal)
+        {
             Ok(lease) => lease,
             Err(error) => {
                 self.secret_inputs.discard(&caller, &request.request_id);

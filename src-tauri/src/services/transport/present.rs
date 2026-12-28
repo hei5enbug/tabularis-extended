@@ -440,9 +440,7 @@ fn list_result(
             low = middle;
         }
     }
-    if low == 0
-        && (!sanitized.is_empty() || (describing && oversized(&build(0, definition_len))))
-    {
+    if low == 0 && (!sanitized.is_empty() || (describing && oversized(&build(0, definition_len)))) {
         return Some(too_large(response));
     }
     Some(build(low, definition_len))

@@ -752,8 +752,17 @@ fn describe의_키_정보는_다섯개로_줄이지_않고_긴_정의도_통째�
     let data = &actual["structuredContent"]["data"];
     assert_eq!(data["foreign_keys"].as_array().unwrap().len(), 12);
     assert_eq!(data["indexes"].as_array().unwrap().len(), 9);
-    assert_eq!(data["indexes"][8]["definition"].as_str().unwrap().len(), 1500);
-    assert_eq!(data["check_constraints"][0]["definition"].as_str().unwrap().len(), 1800);
+    assert_eq!(
+        data["indexes"][8]["definition"].as_str().unwrap().len(),
+        1500
+    );
+    assert_eq!(
+        data["check_constraints"][0]["definition"]
+            .as_str()
+            .unwrap()
+            .len(),
+        1800
+    );
     assert_eq!(data["properties"]["labels"].as_array().unwrap().len(), 8);
     assert_eq!(data["definition"], definition);
     assert!(data.get("truncation_reason").is_none());
@@ -777,7 +786,10 @@ fn describe의_정의가_응답에_맞지_않으면_정의만_줄이고_사유�
     assert!(shown.len() < definition.len() && shown.len() > 1024);
     assert!(definition.starts_with(shown));
     assert_eq!(data["truncated"], true);
-    assert_eq!(data["truncation_reason"], "definition_shortened_to_fit_response");
+    assert_eq!(
+        data["truncation_reason"],
+        "definition_shortened_to_fit_response"
+    );
     assert_eq!(data["definition_bytes"], definition.len());
     assert_eq!(data["foreign_keys"].as_array().unwrap().len(), 12);
     assert_eq!(data["columns"].as_array().unwrap().len(), 2);

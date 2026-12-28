@@ -317,7 +317,9 @@ pub async fn run_mcp() -> i32 {
                 signal,
             )
             .await;
+        crate::mcp::release_paged_results();
         let cleanup = core.shutdown().await;
+        crate::mcp::termination::stop_tunnels();
         match result {
             Ok(code) => {
                 cleanup?;

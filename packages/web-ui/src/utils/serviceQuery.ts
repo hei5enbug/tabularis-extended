@@ -351,6 +351,30 @@ export function queryUsesSnapshot(intent: 'run' | 'page', result: QueryResult | 
     return intent === 'page' && !!result?.service;
 }
 
+export interface QueryTarget {
+    driver: string;
+    database: string;
+}
+
+/** Driver and database a query on `connectionId` runs with; the open connection needs no saved entry. */
+export function queryTarget(
+    connections: readonly {
+        id: string;
+        params: {driver: string; database: string | string[]};
+    }[],
+    connectionId: string,
+    active: {connectionId: string | null; driver: string | null; database: string | null},
+): QueryTarget | null {
+    const params = connections.find((connection) => connection.id === connectionId)?.params;
+    if (params) {
+        const {driver, database} = params;
+        if (typeof database === 'string') return {driver, database};
+        return {driver, database: database.length === 1 ? database[0] : ''};
+    }
+    if (connectionId !== active.connectionId || !active.driver) return null;
+    return {driver: active.driver, database: active.database ?? ''};
+}
+
 export function captureQueryCapabilities(
     drivers: readonly Pick<PluginManifest, 'id' | 'capabilities'>[],
     driverId: string,
@@ -358,9 +382,8 @@ export function captureQueryCapabilities(
     activeConnectionId: string | null,
     activeCapabilities: DriverCapabilities | null,
 ): DriverCapabilities {
+    if (connectionId === activeConnectionId && activeCapabilities) return activeCapabilities;
     const driver = drivers.find((driver) => driver.id === driverId);
     if (!driver) throw new Error('The saved connection driver is unavailable.');
-    return connectionId === activeConnectionId && activeCapabilities
-        ? activeCapabilities
-        : driver.capabilities;
+    return driver.capabilities;
 }

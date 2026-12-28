@@ -17,6 +17,7 @@ mod tests {
             environment: None,
             revision: crate::models::INITIAL_REVISION,
             managed: false,
+            managed_by: None,
         }
     }
 

@@ -139,7 +139,13 @@ impl LegacyMcpBackend for NativeLegacyMcp {
     ) -> Option<Result<Value, LegacyFailure>> {
         if !matches!(
             name,
-            "list_connections" | "list_databases" | "list_tables" | "describe_table" | "run_query"
+            "list_connections"
+                | "list_databases"
+                | "list_tables"
+                | "describe_table"
+                | "run_query"
+                | super::result_pages::FETCH_TOOL
+                | super::result_pages::CLOSE_TOOL
         ) {
             return None;
         }

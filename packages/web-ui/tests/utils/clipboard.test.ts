@@ -166,6 +166,38 @@ describe('clipboard utils', () => {
         });
     });
 
+    describe('duplicate column labels in JSON', () => {
+        it('keeps both values of a joined result and matches the export keys', () => {
+            const columns = ['id', 'customer_id', 'total', 'id', 'name'];
+            const row = [501, 7, 19.9, 7, 'Ada'];
+            const expected = '{"id":501,"customer_id":7,"total":19.9,"id_1":7,"name":"Ada"}';
+            expect(rowToJSON(row, columns)).toBe(expected);
+            expect(rowsToJSON([row], columns)).toBe(`[${expected}]`);
+        });
+
+        it('renames the repeat of a two-column id result', () => {
+            expect(rowsToJSON([[17, 42]], ['id', 'id'])).toBe('[{"id":17,"id_1":42}]');
+        });
+
+        it('avoids colliding with an existing label', () => {
+            expect(rowsToJSON([[1, 2, 3]], ['id', 'id', 'id_1'])).toBe(
+                '[{"id":1,"id_2":2,"id_1":3}]',
+            );
+        });
+
+        it('keeps __proto__ as an ordinary key', () => {
+            const json = rowsToJSON([[1, 2]], ['__proto__', 'a']);
+            expect(json).toBe('[{"__proto__":1,"a":2}]');
+            expect(rowToJSON([1], ['__proto__'])).toBe('{"__proto__":1}');
+        });
+
+        it('keeps duplicates for column copy and formatRowsForCopy', () => {
+            expect(formatRowsForCopy([[17, 42]], ['id', 'id'], 'json')).toBe(
+                '[{"id":17,"id_1":42}]',
+            );
+        });
+    });
+
     describe('rowsToJSON', () => {
         it('should convert multiple rows to a JSON array string', () => {
             const rows = [
@@ -651,6 +683,13 @@ describe('clipboard utils', () => {
 });
 
 describe('CSV clipboard quoting', () => {
+    it('distinguishes an empty string record from no records', () => {
+        expect(rowsToCSVWithHeaders([], ['v'])).toBe('v');
+        expect(rowsToCSVWithHeaders([['']], ['v'])).toBe('v\n""');
+        expect(rowsToCSV([[''], ['A'], [''], ['']])).toBe('""\nA\n""\n""');
+        expect(rowToCSV(['', 'B'])).toBe(',B');
+    });
+
     it('quotes a value that contains the delimiter', () => {
         expect(rowToCSV(['Rome, Italy', 3])).toBe('"Rome, Italy",3');
     });
@@ -693,6 +732,12 @@ describe('rowsToMarkdown', () => {
     it('renders null/undefined cells with the null label', () => {
         const result = rowsToMarkdown([[null, undefined]], ['a', 'b']);
         expect(result).toBe('| a | b |\n| --- | --- |\n| null | null |');
+    });
+
+    it('keeps mixed line endings inside Markdown headers and cells', () => {
+        expect(rowsToMarkdown([['a\rb\r\nc\nd', 42]], ['v\rname', 'n'])).toBe(
+            '| v<br>name | n |\n| --- | --- |\n| a<br>b<br>c<br>d | 42 |',
+        );
     });
 
     it('escapes pipes and converts newlines to <br>', () => {

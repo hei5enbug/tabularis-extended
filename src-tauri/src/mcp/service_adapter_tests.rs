@@ -7,7 +7,7 @@ fn adapter(h: &Harness) -> NativeLegacyMcp {
 }
 
 #[tokio::test]
-async fn 기존_다섯_도구와_공통_도구가_같은_카탈로그에_존재한다() {
+async fn 기존_일곱_도구와_공통_도구가_같은_카탈로그에_존재한다() {
     // given
     let h = Harness::new().await;
     h.core.transport.set_legacy(Arc::new(adapter(&h))).unwrap();
@@ -19,18 +19,20 @@ async fn 기존_다섯_도구와_공통_도구가_같은_카탈로그에_존재�
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tools.len(), 58);
+    assert_eq!(tools.len(), 60);
     assert_eq!(
-        names[..5],
+        names[..7],
         [
             "list_connections",
             "list_databases",
             "list_tables",
             "describe_table",
-            "run_query"
+            "run_query",
+            "fetch_result_page",
+            "close_result"
         ]
     );
-    let service = &names[5..];
+    let service = &names[7..];
     assert_eq!(service.len(), 53);
     assert!(service.contains(&"table_preview") && service.contains(&"job_list"));
     assert!(!names.contains(&"credential_import") && !names.contains(&"connection_delete"));

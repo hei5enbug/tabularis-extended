@@ -77,7 +77,10 @@ async fn first_call_starts_the_process_that_construction_did_not() {
 
     // then
     assert_eq!(answer.expect("no answer in time").unwrap(), json!("pong"));
-    let pid = driver.process.pid().expect("the first call starts the child");
+    let pid = driver
+        .process
+        .pid()
+        .expect("the first call starts the child");
     assert!(!has_exited(pid), "the started plugin should be running");
     assert_eq!(start_count(dir.path()), 1);
     driver.terminate().await;

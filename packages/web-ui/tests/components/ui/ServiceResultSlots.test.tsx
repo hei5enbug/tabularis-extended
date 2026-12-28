@@ -36,9 +36,15 @@ vi.mock('../../../src/hooks/useRowEditor', () => ({
     }),
 }));
 vi.mock('../../../src/components/ui/FieldEditor', () => ({
-    FieldEditor: (props: {name: string; value: unknown; onChange: (value: unknown) => void}) => (
+    FieldEditor: (props: {
+        name: string;
+        value: unknown;
+        disabled?: boolean;
+        onChange: (value: unknown) => void;
+    }) => (
         <input
             aria-label={props.name}
+            disabled={props.disabled}
             value={String(props.value)}
             onChange={(event) => props.onChange(event.target.value)}
         />

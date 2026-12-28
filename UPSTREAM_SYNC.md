@@ -55,17 +55,24 @@ To give up, run `git merge --abort`. The `sync/upstream-<tag>` branch stays, so 
 
 ## Conflict hotspots
 
-These upstream files carry the most fork changes against `v0.35.0`, so they are the most likely to conflict. The
-list is based on how many lines changed, not on a tested merge.
+These upstream files carry the most fork changes against `v0.38.0`, so they are the most likely to conflict. The
+list is based on how many lines changed.
 
-- `src-tauri/src/plugins/driver.rs` (about 880 changed lines)
-- `src-tauri/src/application/connections.rs`
+- `src-tauri/src/plugins/driver.rs` (about 890 changed lines)
 - `packages/web-ui/src/pages/Editor.tsx`
 - `src-tauri/src/persistence.rs`
-- `packages/web-ui/src/components/modals/NewConnectionModal.tsx`
 - `src-tauri/src/mcp/mod.rs`
-- `src-tauri/src/transport/desktop/commands.rs`
+- `packages/web-ui/src/components/modals/NewConnectionModal.tsx`
 - `packages/web-ui/src/components/modals/AiApprovalModal.tsx`
+- `src-tauri/src/transport/desktop/commands.rs`
+- `src-tauri/src/application/connections.rs`
+
+A merge without conflicts can still leave a gap, because the fork serves queries on a second path. When upstream
+adds a rule for connections, credentials, or MCP access, check that these files apply it too:
+
+- `src-tauri/src/services/platform/access.rs` decides what a service tool may reach.
+- `src-tauri/src/transport/desktop/service_gui.rs` finds the credentials for PostgreSQL Plus and SQL Server Plus.
+- `src-tauri/src/mcp/service_adapter.rs` lists the upstream MCP tools that the fork's server forwards.
 
 `monaco-editor` ships its own copy of DOMPurify inside its code, and `pnpm audit` cannot see that copy. The fork
 replaces it in two fork-only places:

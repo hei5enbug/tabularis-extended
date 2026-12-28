@@ -181,6 +181,7 @@ fn linked_connection(id: &str, profile_id: &str) -> SavedConnection {
         environment: None,
         managed: false,
         revision: crate::models::INITIAL_REVISION,
+        managed_by: None,
     }
 }
 

@@ -173,13 +173,19 @@ async fn builtin_registration_contains_only_mysql_and_sqlite() {
 
     assert_eq!(BUILTIN_DRIVER_IDS, ["mysql", "sqlite"]);
     let manifests = list_drivers().await;
-    assert_eq!(ids_of_builtin_registrations(&manifests), ["mysql", "sqlite"]);
+    assert_eq!(
+        ids_of_builtin_registrations(&manifests),
+        ["mysql", "sqlite"]
+    );
     assert!(manifests
         .iter()
         .filter(|m| m.is_builtin)
         .all(|m| BUILTIN_DRIVER_IDS.contains(&m.id.as_str())));
     for retired in ["postgres", "postgresql", "sqlserver", "mssql"] {
-        assert!(get_driver(retired).await.is_none(), "{retired} must not be built in");
+        assert!(
+            get_driver(retired).await.is_none(),
+            "{retired} must not be built in"
+        );
     }
 }
 

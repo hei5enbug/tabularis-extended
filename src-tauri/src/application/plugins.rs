@@ -160,7 +160,10 @@ pub async fn fetch_plugin_registry(
                 && crate::ai_assistants::is_builtin(&plugin.id))
                 && matches!(
                     plugin.kind.as_deref(),
-                    None | Some("driver") | Some("cloud") | Some("theme") | Some("extension")
+                    None | Some("driver")
+                        | Some("cloud")
+                        | Some("theme")
+                        | Some("extension")
                         | Some("ai-assistant")
                 )
         })
@@ -291,6 +294,8 @@ pub async fn install_plugin(
     )
     .await?;
 
+    // Another version may read the models of its gateway differently.
+    clear_assistant_models(runtime, &plugin_id);
     let (interpreter_override, settings) = plugin_configuration(&config, &plugin_id);
     let plugin_dir = resolve_plugin_dir_in(&plugins_dir, &plugin_id)?;
     crate::plugins::manager::load_plugin_from_dir(&plugin_dir, interpreter_override, settings)
@@ -303,6 +308,14 @@ pub async fn install_plugin(
 pub fn cancel_plugin_install(plugin_id: String) -> Result<bool, String> {
     validate_plugin_id(&plugin_id)?;
     Ok(crate::plugins::install_cancellation::cancel(&plugin_id))
+}
+
+/// Forgets the models of a driver's assistant. The files on disk have already
+/// changed, so a stale cache must not report the whole operation as failed.
+fn clear_assistant_models(runtime: &RuntimeContext, plugin_id: &str) {
+    if let Err(error) = crate::ai::invalidate_provider_models_cache(runtime, plugin_id) {
+        log::warn!("Could not clear the cached AI models of {plugin_id}: {error}");
+    }
 }
 
 pub async fn uninstall_plugin(runtime: &RuntimeContext, plugin_id: String) -> Result<(), String> {
@@ -319,7 +332,11 @@ pub async fn uninstall_plugin(runtime: &RuntimeContext, plugin_id: String) -> Re
     }
     crate::drivers::registry::unregister_driver(&plugin_id).await;
     crate::drivers::registry::unregister_manifest(&plugin_id).await;
-    installer::uninstall_from(&runtime.paths.plugins_dir(), &plugin_id)
+    installer::uninstall_from(&runtime.paths.plugins_dir(), &plugin_id)?;
+    // The driver may have declared an AI assistant, which leaves with it.
+    clear_assistant_models(runtime, &plugin_id);
+    crate::ai_assistants::notify_changed(runtime);
+    Ok(())
 }
 
 pub fn get_installed_plugins(runtime: &RuntimeContext) -> Vec<InstalledPluginInfo> {

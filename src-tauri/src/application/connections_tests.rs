@@ -120,6 +120,7 @@ fn mcp_approval_overrides_survive_reload_and_can_be_cleared_independently() {
             &restarted,
             &restarted_state,
             selected.id.clone(),
+            None,
             "Renamed".into(),
             serde_json::from_value(params).unwrap(),
             Default::default(),
@@ -722,6 +723,73 @@ fn duplicate_clears_a_missing_uri_marker() {
 }
 
 #[test]
+fn password_recovery_rejects_a_stale_snapshot_before_writing_secrets() {
+    let (_temp, runtime, state) = fixture();
+    let mut original = connection_params("");
+    original.password = None;
+    original.save_in_keychain = Some(false);
+    let saved = save_connection(
+        &runtime,
+        &state,
+        "Orders".into(),
+        original.clone(),
+        Default::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    let expected = json(&saved).unwrap();
+    let mut edited = original;
+    edited.host = Some("new.example".into());
+    let current = update_connection(
+        &runtime,
+        &state,
+        saved.id.clone(),
+        None,
+        "Orders".into(),
+        edited.clone(),
+        Default::default(),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let recover = |snapshot: &Value, mut params: ConnectionParams| {
+        params.password = Some("new-secret".into());
+        params.save_in_keychain = Some(true);
+        update_connection(
+            &runtime,
+            &state,
+            saved.id.clone(),
+            Some(snapshot),
+            "Orders".into(),
+            params,
+            Default::default(),
+            None,
+            None,
+            None,
+        )
+    };
+    assert!(recover(&expected, saved.params)
+        .unwrap_err()
+        .contains("connection changed"));
+    let account = secret_account(&saved.id, DB_SECRET_SUFFIX);
+    assert!(runtime.secrets.get(&account).unwrap().is_none());
+    assert_eq!(
+        find_connection(&load_file(&runtime).unwrap(), &saved.id)
+            .unwrap()
+            .params
+            .host,
+        edited.host
+    );
+    recover(&json(current).unwrap(), edited).unwrap();
+    assert_eq!(
+        runtime.secrets.get(&account).unwrap().as_deref(),
+        Some("new-secret")
+    );
+}
+
+#[test]
 fn update_omitted_password_retains_the_secret_when_disabling_keychain() {
     let (_temp, runtime, state) = fixture();
     let saved = save_connection(
@@ -740,6 +808,7 @@ fn update_omitted_password_retains_the_secret_when_disabling_keychain() {
         &runtime,
         &state,
         saved.id.clone(),
+        None,
         "Edited".into(),
         params,
         Default::default(),
@@ -806,6 +875,7 @@ async fn switching_to_multiple_databases_backfills_saved_queries_and_history() {
         &runtime,
         &state,
         saved.id.clone(),
+        None,
         "Edited".into(),
         params,
         Default::default(),
@@ -855,6 +925,7 @@ fn switching_driver_does_not_keep_the_previous_drivers_uri() {
         &runtime,
         &state,
         saved.id.clone(),
+        None,
         "Edited".into(),
         params,
         Default::default(),
@@ -986,6 +1057,7 @@ fn plugin_secrets_live_in_the_keychain_for_the_whole_connection_lifecycle() {
         &runtime,
         &state,
         saved.id.clone(),
+        None,
         "Plugin".into(),
         persisted.params,
         cleared,
@@ -1026,6 +1098,7 @@ fn sql_builder_secrets_bind_stored_plugin_secrets_and_tolerate_missing_ones() {
         environment: None,
         revision: crate::models::INITIAL_REVISION,
         managed: false,
+        managed_by: None,
     };
 
     bind_sql_builder_secrets(&runtime, &mut connection).unwrap();
@@ -1349,6 +1422,7 @@ fn ssh_secrets_follow_the_tunnel_toggle() {
         &runtime,
         &state,
         with_ssh.id.clone(),
+        None,
         "Tunnel".into(),
         edit.clone(),
         Default::default(),
@@ -1365,6 +1439,7 @@ fn ssh_secrets_follow_the_tunnel_toggle() {
         &runtime,
         &state,
         with_ssh.id.clone(),
+        None,
         "Tunnel".into(),
         edit,
         Default::default(),
@@ -1434,6 +1509,7 @@ fn profile_connection(
         environment: None,
         managed: false,
         revision: crate::models::INITIAL_REVISION,
+        managed_by: None,
     }
 }
 
@@ -1684,6 +1760,43 @@ fn credential_profile_password_does_not_share_keychain_account_with_connection_i
         without_connection_secret.password.as_deref(),
         Some("profile-password")
     );
+}
+
+#[test]
+fn 관리되는_연결은_관리_원본이_없으면_저장된_비밀번호로_대신하지_않는다() {
+    // given
+    let (_temp, runtime, _state, secrets) = fixture_with_secrets();
+    secrets.set("managed:db", "keychain-password").unwrap();
+    let local = profile_connection("local", "user", None, None);
+    let mut managed = profile_connection("managed", "user", None, None);
+    managed.managed_by = Some("missing-source".to_string());
+    let params = managed.params.clone();
+    store_profile_fixture(&runtime, vec![local, managed], Vec::new());
+
+    // when
+    let resolved = ["local", "managed"]
+        .map(|id| resolve_managed_params(&runtime, id, &params).map(|p| p.is_some()));
+
+    // then
+    assert_eq!(resolved[0], Ok(false));
+    assert!(resolved[1].as_ref().unwrap_err().contains("missing-source"));
+}
+
+#[test]
+fn 관리되는_연결의_비밀번호만_바꾸는_요청은_거절하고_키체인에_쓰지_않는다() {
+    // given
+    let (_temp, runtime, state, secrets) = fixture_with_secrets();
+    let mut managed = profile_connection("managed", "user", None, None);
+    managed.managed_by = Some("missing-source".to_string());
+    managed.params.save_in_keychain = Some(true);
+    store_profile_fixture(&runtime, vec![managed], Vec::new());
+
+    // when
+    let result = update_connection_password(&runtime, &state, "managed", Some("new"), None);
+
+    // then
+    assert!(result.unwrap_err().contains("shared connection"));
+    assert_eq!(secrets.get("managed:db").unwrap(), None);
 }
 
 #[test]
@@ -1989,7 +2102,9 @@ fn collect_secret_values_keeps_other_passwords_when_one_profile_read_fails() {
         }),
     );
     let values = collect_secret_values(&runtime).unwrap();
-    assert!(values.iter().any(|value| value == "readable-profile-secret"));
+    assert!(values
+        .iter()
+        .any(|value| value == "readable-profile-secret"));
     assert!(values.iter().any(|value| value == "connection-secret"));
     assert!(!values.iter().any(|value| value == "failing-profile-secret"));
 }
@@ -2090,6 +2205,7 @@ async fn linking_profile_abc_to_connection_abc_profile_is_rejected() {
         &runtime,
         &state,
         ConnectionCommand::UpdateConnection {
+            expected_connection: None,
             id: "abc:profile".to_string(),
             name: existing.name,
             params,
@@ -2273,6 +2389,7 @@ async fn update_connection_unlinks_credential_profile_and_persists_inline_passwo
         &runtime,
         &state,
         ConnectionCommand::UpdateConnection {
+            expected_connection: None,
             id: connection_id.clone(),
             name: "Linked".to_string(),
             params: unlinked,
@@ -2608,6 +2725,7 @@ fn plugin_service_bundles_are_removed_on_delete_or_connection_retargeting() {
                 &runtime,
                 &state,
                 saved.id.clone(),
+                None,
                 "Changed".into(),
                 params,
                 Default::default(),
@@ -3463,9 +3581,15 @@ fn redacted_connections_drop_every_credential_field() {
         environment: None,
         managed: true,
         revision: crate::models::INITIAL_REVISION,
+        managed_by: None,
     };
 
-    let json = serde_json::to_string(&redact_connection(connection)).unwrap();
+    let redacted = redact_connection(connection);
+    assert!(redacted.params.has_inline_password);
+    let json = serde_json::to_string(&redacted).unwrap();
+    let round_trip: SavedConnection = serde_json::from_str(&json).unwrap();
+    assert!(!round_trip.params.has_inline_password);
+    assert!(!redact_connection(round_trip).params.has_inline_password);
     for secret in [
         "db-secret",
         "uri-secret",
@@ -3502,6 +3626,7 @@ fn updating_and_duplicating_never_clear_or_copy_the_managed_marker() {
         &runtime,
         &state,
         saved.id.clone(),
+        None,
         "Renamed".into(),
         connection_params("db-secret"),
         HashMap::new(),
@@ -3631,6 +3756,7 @@ fn retargeting_a_profile_linked_connection_drops_service_secrets_and_keeps_the_p
         &runtime,
         &state,
         saved.id.clone(),
+        None,
         "Changed".into(),
         params,
         Default::default(),
@@ -3969,22 +4095,13 @@ fn update_group_racing_profile_delete_does_not_resurrect_the_profile() {
         "profile-secret".to_string(),
     )
     .unwrap();
-    let group = create_group(
-        &runtime,
-        &state,
-        "Projects".to_string(),
-        None,
-    )
-    .unwrap();
+    let group = create_group(&runtime, &state, "Projects".to_string(), None).unwrap();
     let group_id = group.id.clone();
     let renamed_group_id = group_id.clone();
     let writer_runtime = runtime.clone();
     let writer_state = Arc::clone(&state);
-    let (writer_result, delete_result) = run_profile_delete_after_writer_read(
-        &runtime,
-        &state,
-        profile.id.clone(),
-        move || {
+    let (writer_result, delete_result) =
+        run_profile_delete_after_writer_read(&runtime, &state, profile.id.clone(), move || {
             update_group(
                 &writer_runtime,
                 &writer_state,
@@ -3994,8 +4111,7 @@ fn update_group_racing_profile_delete_does_not_resurrect_the_profile() {
                 None,
             )
             .map(|_| ())
-        },
-    );
+        });
     assert_writer_and_profile_delete_both_apply(
         &runtime,
         &profile.id,
@@ -4034,11 +4150,8 @@ fn update_connection_tag_racing_profile_delete_does_not_resurrect_the_profile() 
     let edited_tag_id = tag_id.clone();
     let writer_runtime = runtime.clone();
     let writer_state = Arc::clone(&state);
-    let (writer_result, delete_result) = run_profile_delete_after_writer_read(
-        &runtime,
-        &state,
-        profile.id.clone(),
-        move || {
+    let (writer_result, delete_result) =
+        run_profile_delete_after_writer_read(&runtime, &state, profile.id.clone(), move || {
             update_connection_tag(
                 &writer_runtime,
                 &writer_state,
@@ -4046,8 +4159,7 @@ fn update_connection_tag_racing_profile_delete_does_not_resurrect_the_profile() 
                 "Staging".to_string(),
                 "#00ff00".to_string(),
             )
-        },
-    );
+        });
     assert_writer_and_profile_delete_both_apply(
         &runtime,
         &profile.id,
@@ -4090,11 +4202,8 @@ fn set_selected_databases_racing_profile_delete_does_not_resurrect_the_profile()
     let selected_connection_id = connection_id.clone();
     let writer_runtime = runtime.clone();
     let writer_state = Arc::clone(&state);
-    let (writer_result, delete_result) = run_profile_delete_after_writer_read(
-        &runtime,
-        &state,
-        profile.id.clone(),
-        move || {
+    let (writer_result, delete_result) =
+        run_profile_delete_after_writer_read(&runtime, &state, profile.id.clone(), move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -4105,8 +4214,7 @@ fn set_selected_databases_racing_profile_delete_does_not_resurrect_the_profile()
                     &connection_id,
                     vec!["analytics".to_string(), "warehouse".to_string()],
                 ))
-        },
-    );
+        });
     assert_writer_and_profile_delete_both_apply(
         &runtime,
         &profile.id,
@@ -4120,10 +4228,7 @@ fn set_selected_databases_racing_profile_delete_does_not_resurrect_the_profile()
                 .expect("database selection must persist");
             assert_eq!(
                 connection.params.database,
-                DatabaseSelection::Multiple(vec![
-                    "analytics".to_string(),
-                    "warehouse".to_string()
-                ])
+                DatabaseSelection::Multiple(vec!["analytics".to_string(), "warehouse".to_string()])
             );
         },
     );
@@ -4154,12 +4259,10 @@ fn delete_connection_racing_profile_delete_does_not_resurrect_the_profile() {
     let deleted_connection_id = connection_id.clone();
     let writer_runtime = runtime.clone();
     let writer_state = Arc::clone(&state);
-    let (writer_result, delete_result) = run_profile_delete_after_writer_read(
-        &runtime,
-        &state,
-        profile.id.clone(),
-        move || delete_connection(&writer_runtime, &writer_state, &connection_id),
-    );
+    let (writer_result, delete_result) =
+        run_profile_delete_after_writer_read(&runtime, &state, profile.id.clone(), move || {
+            delete_connection(&writer_runtime, &writer_state, &connection_id)
+        });
     assert_writer_and_profile_delete_both_apply(
         &runtime,
         &profile.id,
@@ -4276,4 +4379,196 @@ fn provider_save_racing_a_profile_delete_keeps_the_link() {
         .recv_timeout(Duration::from_secs(5))
         .expect("delete should finish once the provider save releases the connections file lock");
     assert_profile_link_survives_racing_delete(&runtime, &profile.id, save_result, delete_result);
+}
+
+#[test]
+fn filter_connections_file_for_principal_filters_groups_tags_and_credential_profiles() {
+    use crate::application::{AccessGrant, AccessGrantStore, AuthenticatedPrincipal};
+    use crate::models::{ConnectionGroup, ConnectionTag, CredentialProfile};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = AccessGrantStore::empty();
+    store
+        .commit_upsert(
+            temp.path(),
+            AccessGrant {
+                tenant_id: "tenant-a".into(),
+                user_id: "alice".into(),
+                connection_id: "conn-a".into(),
+                allowed_databases: Some(vec!["app_prod".into()]),
+            },
+        )
+        .unwrap();
+
+    let mut params_a = connection_params("secret-a");
+    params_a.credential_profile_id = Some("prof-a".into());
+    params_a.database = DatabaseSelection::Multiple(vec!["app_prod".into(), "reporting".into()]);
+    let mut params_b = connection_params("secret-b");
+    params_b.credential_profile_id = Some("prof-b".into());
+
+    let mut file = ConnectionsFile {
+        source_revision: None,
+        connections: vec![
+            SavedConnection {
+                revision: crate::models::INITIAL_REVISION,
+                id: "conn-a".into(),
+                name: "Conn A".into(),
+                params: params_a,
+                plugin_secret_keys: Vec::new(),
+                managed: true,
+                managed_by: None,
+                group_id: Some("grp-child".into()),
+                sort_order: None,
+                detect_json_in_text_columns: None,
+                appearance: None,
+                tag_ids: Some(vec!["tag-a".into()]),
+                environment: None,
+            },
+            SavedConnection {
+                revision: crate::models::INITIAL_REVISION,
+                id: "conn-b".into(),
+                name: "Conn B".into(),
+                params: params_b,
+                plugin_secret_keys: Vec::new(),
+                managed: true,
+                managed_by: None,
+                group_id: Some("grp-bob".into()),
+                sort_order: None,
+                detect_json_in_text_columns: None,
+                appearance: None,
+                tag_ids: Some(vec!["tag-b".into()]),
+                environment: None,
+            },
+        ],
+        groups: vec![
+            ConnectionGroup {
+                id: "grp-root".into(),
+                name: "Root".into(),
+                parent_id: None,
+                sort_order: 0,
+                collapsed: false,
+            },
+            ConnectionGroup {
+                id: "grp-child".into(),
+                name: "Child".into(),
+                parent_id: Some("grp-root".into()),
+                sort_order: 1,
+                collapsed: false,
+            },
+            ConnectionGroup {
+                id: "grp-bob".into(),
+                name: "Bob".into(),
+                parent_id: None,
+                sort_order: 2,
+                collapsed: false,
+            },
+        ],
+        tags: vec![
+            ConnectionTag {
+                id: "tag-a".into(),
+                name: "Tag A".into(),
+                color: "#111111".into(),
+            },
+            ConnectionTag {
+                id: "tag-b".into(),
+                name: "Tag B".into(),
+                color: "#222222".into(),
+            },
+        ],
+        credential_profiles: vec![
+            CredentialProfile {
+                id: "prof-a".into(),
+                name: "Alice Profile".into(),
+                username: "alice_db".into(),
+            },
+            CredentialProfile {
+                id: "prof-b".into(),
+                name: "Bob Profile".into(),
+                username: "bob_db".into(),
+            },
+        ],
+    };
+
+    let alice = AuthenticatedPrincipal::new("tenant-a", "alice").unwrap();
+    filter_connections_file_for_principal(&store, &alice, &mut file);
+
+    assert_eq!(file.connections.len(), 1);
+    assert_eq!(file.connections[0].id, "conn-a");
+    assert_eq!(
+        file.connections[0].params.database,
+        DatabaseSelection::Single("app_prod".into())
+    );
+    let group_ids: Vec<&str> = file.groups.iter().map(|g| g.id.as_str()).collect();
+    assert_eq!(group_ids, vec!["grp-root", "grp-child"]);
+    let tag_ids: Vec<&str> = file.tags.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(tag_ids, vec!["tag-a"]);
+    let profile_ids: Vec<&str> = file
+        .credential_profiles
+        .iter()
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(profile_ids, vec!["prof-a"]);
+}
+
+#[test]
+fn updating_credential_profile_username_evicts_dependent_auto_iam_tokens() {
+    let (_temp, runtime, state) = fixture();
+    let profile = create_credential_profile(
+        &runtime,
+        &state,
+        "RDS Shared".to_string(),
+        "iam-user-a".to_string(),
+        "unused".to_string(),
+    )
+    .unwrap();
+
+    let saved = save_connection(
+        &runtime,
+        &state,
+        "RDS MySQL".to_string(),
+        ConnectionParams {
+            driver: "mysql".to_string(),
+            host: Some("mydb.rds.amazonaws.com".to_string()),
+            port: Some(3306),
+            database: DatabaseSelection::Single("app".to_string()),
+            credential_profile_id: Some(profile.id.clone()),
+            use_iam_auth: Some(true),
+            iam_auto_generate_token: Some(true),
+            iam_aws_region: Some("eu-central-1".to_string()),
+            ..Default::default()
+        },
+        HashMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    let cache = crate::rds_iam_auth::global_cache();
+    cache.set(None, &saved.id, "tok-user-a".to_string());
+
+    // Renaming the profile without changing the username preserves the cached IAM token.
+    let affected = update_credential_profile(
+        &runtime,
+        &state,
+        profile.id.clone(),
+        "RDS Shared Renamed".to_string(),
+        "iam-user-a".to_string(),
+        None,
+    )
+    .unwrap();
+    assert!(affected.is_empty());
+    assert_eq!(cache.get(None, &saved.id).as_deref(), Some("tok-user-a"));
+
+    // Changing the username evicts the cached IAM token and reports the connection for pool close.
+    let affected = update_credential_profile(
+        &runtime,
+        &state,
+        profile.id.clone(),
+        "RDS Shared Renamed".to_string(),
+        "iam-user-b".to_string(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(affected, vec![(saved.id.clone(), "mysql".to_string())]);
+    assert_eq!(cache.get(None, &saved.id), None);
 }

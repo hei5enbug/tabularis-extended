@@ -55,13 +55,23 @@ impl<R: tauri::Runtime> ServiceParamExpander for GuiParamExpander<R> {
         let params = super::commands::expand_k8s_connection_params(&self.app, &params)
             .await
             .map_err(|_| failure(ErrorCode::AuthRequired))?;
-        let cache = self
-            .app
-            .try_state::<Arc<crate::credential_cache::CredentialCache>>()
-            .map(|state| state.inner().clone());
-        let params =
-            restore_saved_secrets(Arc::new(KeychainSecrets::new(cache)), params, connection_id)
-                .await?;
+        let managed = crate::application::connections::resolve_managed_params(
+            &self.app.state::<crate::runtime::RuntimeContext>(),
+            connection_id,
+            &params,
+        )
+        .map_err(|_| failure(ErrorCode::AuthRequired))?;
+        let params = match managed {
+            Some(params) => params,
+            None => {
+                let cache = self
+                    .app
+                    .try_state::<Arc<crate::credential_cache::CredentialCache>>()
+                    .map(|state| state.inner().clone());
+                restore_saved_secrets(Arc::new(KeychainSecrets::new(cache)), params, connection_id)
+                    .await?
+            }
+        };
         crate::commands::resolve_connection_params_with_id(&params, connection_id)
             .map_err(|_| failure(ErrorCode::AuthRequired))
     }

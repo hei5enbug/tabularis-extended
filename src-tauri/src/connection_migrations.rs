@@ -41,23 +41,18 @@ pub(crate) fn stale_postgres_ssl_mode_replacement(value: &str) -> Option<&'stati
 
 /// Rewrites `conn.params.ssl_mode` in place if `conn`'s driver resolves (via
 /// `dialects`) to the postgres SQL dialect and its stored value is a stale
-/// MySQL-style spelling. Builtin `"postgres"` connections are excluded —
-/// their own dropdown was always correct, so nothing there needs migrating.
-/// A driver whose manifest doesn't declare `sql_dialect` (`None`, or absent
-/// from the map because it never resolved) is treated as NOT postgres —
-/// deliberately not defaulted, unlike the splitter's own historical
-/// postgres-default, because this migration must distinguish "explicitly
-/// postgres" from "unspecified" to avoid rewriting a driver's SSL value
-/// based on a guess.
+/// MySQL-style spelling. A driver whose manifest doesn't declare
+/// `sql_dialect` (`None`, or absent from the map because it never resolved)
+/// is treated as NOT postgres — deliberately not defaulted, unlike the
+/// splitter's own historical postgres-default, because this migration must
+/// distinguish "explicitly postgres" from "unspecified" to avoid rewriting a
+/// driver's SSL value based on a guess.
 /// Pure and synchronous so it can be exercised directly in tests without a
 /// live driver registry. Returns whether a rewrite happened.
 pub(crate) fn migrate_connection_ssl_mode_in_place(
     conn: &mut SavedConnection,
     dialects: &HashMap<String, Option<SqlDialect>>,
 ) -> bool {
-    if conn.params.driver == "postgres" {
-        return false;
-    }
     let is_postgres_dialect = dialects
         .get(&conn.params.driver)
         .copied()
@@ -77,10 +72,9 @@ pub(crate) fn migrate_connection_ssl_mode_in_place(
 }
 
 /// Migrates already-persisted `ssl_mode` values on postgres-dialect
-/// connections (driver id other than the builtin `"postgres"`) from the
-/// stale MySQL-style spelling to the Postgres-style spelling the plugin
-/// actually understands. Idempotent — a no-op once every affected
-/// connection has been rewritten.
+/// connections from the stale MySQL-style spelling to the Postgres-style
+/// spelling the plugin actually understands. Idempotent — a no-op once
+/// every affected connection has been rewritten.
 ///
 /// Path-based, no `AppHandle` — callable from both the GUI process (wrapped
 /// by `commands::migrate_postgres_ssl_mode_spelling`, which additionally
@@ -114,8 +108,8 @@ pub async fn migrate_postgres_ssl_mode_spelling_at_path(conn_path: &Path) -> Res
     let mut dialects: HashMap<String, Option<SqlDialect>> = HashMap::new();
     for conn in &observed.connections {
         let driver_id = &conn.params.driver;
-        if driver_id == "postgres" || dialects.contains_key(driver_id) {
-            continue; // builtin driver's own dropdown was always correct
+        if dialects.contains_key(driver_id) {
+            continue;
         }
         if let Some(driver) = driver_registry::get_driver(driver_id).await {
             dialects.insert(
@@ -136,6 +130,92 @@ pub async fn migrate_postgres_ssl_mode_spelling_at_path(conn_path: &Path) -> Res
             eprintln!(
                 "[Migration] Rewriting stale ssl_mode spelling on {} postgres-dialect connection(s)",
                 migrated_count
+            );
+        }
+        Ok(migrated_count > 0)
+    })
+}
+
+/// The built-in driver id being removed and the plugin id that replaces it.
+/// Once the built-in driver is deleted from the codebase, any saved
+/// connection still on `"postgres"` can no longer open (`registry::get_driver`
+/// returns `None`), so every such connection is force-flipped to
+/// `"postgresql"` at launch — no dismissible nudge, no `undoMigration`, no
+/// live fallback. This is the one-directional rewrite that makes removal safe.
+///
+/// The first pair whose plugin is ready wins, so the fork's own PostgreSQL Plus
+/// takes these connections whenever it is installed.
+const FORCE_MIGRATABLE_PAIRS: &[(&str, &str)] = &[
+    ("postgres", crate::driver_remap::POSTGRESQL_PLUS),
+    ("postgres", "postgresql"),
+];
+
+/// Rewrites `conn.params.driver` in place from a built-in id slated for
+/// removal to its replacement plugin id. Pure and synchronous so it can be
+/// exercised directly in tests without a live driver registry. Returns
+/// whether a rewrite happened.
+pub(crate) fn migrate_connection_driver_id_in_place(
+    conn: &mut SavedConnection,
+    pairs: &[(&str, &str)],
+) -> bool {
+    for &(from, to) in pairs {
+        if conn.params.driver == from {
+            conn.params.driver = to.to_string();
+            return true;
+        }
+    }
+    false
+}
+
+/// Force-migrates already-persisted `driver` ids on saved connections from a
+/// built-in driver that is being removed to its replacement plugin. Unlike
+/// the opt-in `useBuiltinDriverMigration` flow, this runs automatically at
+/// launch (no user click, no dismissible banner). There is no
+/// `undoMigration` — the built-in driver is gone, so flipping back is not
+/// possible.
+///
+/// Path-based, no `AppHandle` — callable from both the GUI process (wrapped
+/// by `commands::migrate_builtin_driver_ids`, which invalidates the
+/// connection cache) and the standalone `--mcp` server process. Idempotent —
+/// a no-op once every affected connection has been rewritten. Uses the same
+/// locked read-modify-write as [`migrate_postgres_ssl_mode_spelling_at_path`].
+///
+/// Returns `Ok(true)` only once the rewrite has been committed to disk;
+/// `Ok(false)` means nothing needed migrating.
+pub async fn migrate_builtin_driver_ids_at_path(conn_path: &Path) -> Result<bool, String> {
+    migrate_builtin_driver_ids_when(conn_path, |plugin| plugin == "postgresql").await
+}
+
+/// [`migrate_builtin_driver_ids_at_path`], moving a connection only when
+/// `can_move` accepts the plugin id it would move to. A connection that stays
+/// is left on its built-in id, so nothing is rewritten to a plugin that cannot
+/// serve it yet; the move happens on a later launch once it can.
+pub async fn migrate_builtin_driver_ids_when(
+    conn_path: &Path,
+    can_move: impl Fn(&str) -> bool,
+) -> Result<bool, String> {
+    if !conn_path.exists() {
+        return Ok(false); // Nothing to migrate
+    }
+
+    let ready: Vec<(&str, &str)> = FORCE_MIGRATABLE_PAIRS
+        .iter()
+        .copied()
+        .filter(|(_, to)| can_move(to))
+        .collect();
+    if ready.is_empty() {
+        return Ok(false);
+    }
+    persistence::update_connections_file(conn_path, |conn_file| {
+        let mut migrated_count = 0usize;
+        for conn in conn_file.connections.iter_mut() {
+            if migrate_connection_driver_id_in_place(conn, &ready) {
+                migrated_count += 1;
+            }
+        }
+        if migrated_count > 0 {
+            eprintln!(
+                "[Migration] Moving {migrated_count} connection(s) from the removed built-in postgres driver to its replacement plugin"
             );
         }
         Ok(migrated_count > 0)

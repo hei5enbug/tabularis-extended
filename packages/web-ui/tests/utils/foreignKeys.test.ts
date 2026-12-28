@@ -9,6 +9,7 @@ import {
     buildForeignKeyFilterClause,
     getForeignKeyForPreview,
     getReferencedSchema,
+    formatForeignKeyReference,
 } from '@/utils/foreignKeys';
 
 const fk = (
@@ -141,6 +142,36 @@ describe('foreignKeys', () => {
             );
             expect(buildForeignKeyFilterClause(orgFk, "O'Brien", 'postgres')).toBe(
                 `"id" = 'O''Brien'`,
+            );
+        });
+
+        it('uses mode-independent MySQL literals for strings with backslashes', () => {
+            expect(buildForeignKeyFilterClause(orgFk, "C:\\temp\\O'B", 'mysql')).toBe(
+                "`id` = _utf8mb4 X'433a5c74656d705c4f2742'",
+            );
+            expect(buildForeignKeyFilterClause(orgFk, 'café\\', 'mysql')).toBe(
+                "`id` = _utf8mb4 X'636166c3a95c'",
+            );
+            expect(buildForeignKeyFilterClause(orgFk, 'a\0b', 'mysql')).toBe(
+                "`id` = _utf8mb4 X'610062'",
+            );
+            expect(buildForeignKeyFilterClause(orgFk, 'C:\\temp\\', 'postgres')).toBe(
+                `"id" = 'C:\\temp\\'`,
+            );
+            expect(buildForeignKeyFilterClause(orgFk, 'C:\\temp\\', 'sqlite')).toBe(
+                `"id" = 'C:\\temp\\'`,
+            );
+        });
+
+        it('uses mode-independent literals for a plugin inheriting MySQL syntax', () => {
+            const caps: DriverCapabilities = {
+                ...GOOGLESQL_CAPS,
+                sql_dialect: 'generic',
+                sql_syntax: {extends: 'mysql'},
+            };
+
+            expect(buildForeignKeyFilterClause(orgFk, 'a\\b', caps)).toBe(
+                "`id` = _utf8mb4 X'615c62'",
             );
         });
 
@@ -316,5 +347,41 @@ describe('foreignKeys', () => {
             ]);
             expect(getForeignKeyForPreview('tenant_id', 1, compositeMap)).toBeNull();
         });
+    });
+});
+
+describe('formatForeignKeyReference', () => {
+    it('names the referenced column and the constraint', () => {
+        expect(formatForeignKeyReference(fk('fk_user', 'user_id', 'users', 'id'))).toBe(
+            'users.id (fk_user)',
+        );
+    });
+
+    it('includes the schema when the driver reports one', () => {
+        expect(
+            formatForeignKeyReference({
+                ...fk('fk_user', 'user_id', 'users', 'id'),
+                ref_schema: 'auth',
+            }),
+        ).toBe('auth.users.id (fk_user)');
+    });
+
+    it('omits generated SQLite constraint names', () => {
+        expect(
+            formatForeignKeyReference(fk('fk_0_users', 'user_id', 'users', 'id'), 'sqlite'),
+        ).toBe('users.id');
+    });
+
+    it('keeps names of the same shape on other drivers', () => {
+        expect(
+            formatForeignKeyReference(fk('fk_0_users', 'user_id', 'users', 'id'), 'postgres'),
+        ).toBe('users.id (fk_0_users)');
+        expect(formatForeignKeyReference(fk('fk_0_users', 'user_id', 'users', 'id'))).toBe(
+            'users.id (fk_0_users)',
+        );
+    });
+
+    it('omits the constraint name when it is empty', () => {
+        expect(formatForeignKeyReference(fk('', 'user_id', 'users', 'id'))).toBe('users.id');
     });
 });

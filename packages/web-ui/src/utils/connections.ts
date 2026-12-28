@@ -27,7 +27,7 @@ export type MigrationDirection = 'to-plugin' | 'to-builtin' | null;
  * triggering an action for a driver nothing actually handles yet. Add a pair
  * here in the same commit that wires its `useBuiltinDriverMigration` call.
  */
-const MIGRATABLE_DRIVER_PAIRS: ReadonlySet<string> = new Set(['postgres:postgresql']);
+const MIGRATABLE_DRIVER_PAIRS: ReadonlySet<string> = new Set();
 
 /**
  * Determine whether a connection's current driver is a deprecated built-in
@@ -88,6 +88,12 @@ export interface ConnectionParams {
     ssh_key_file?: string;
     ssh_key_passphrase?: string;
     ssh_allow_passphrase_prompt?: boolean;
+    /** Docker container on the SSH host to forward to instead of host:port. */
+    docker_container?: string;
+    docker_compose_project?: string;
+    docker_compose_service?: string;
+    docker_network?: string;
+    docker_relay?: 'exec' | 'run';
     // K8s
     k8s_enabled?: boolean;
     k8s_connection_id?: string;
@@ -96,6 +102,8 @@ export interface ConnectionParams {
     k8s_resource_type?: string;
     k8s_resource_name?: string;
     k8s_port?: number;
+    /** kubectl on the SSH host (`remote`) or here through its SOCKS5 proxy (`proxy`). */
+    k8s_ssh_mode?: 'remote' | 'proxy';
     // AWS SSM
     ssm_enabled?: boolean;
     ssm_target?: string;
@@ -325,10 +333,11 @@ export function getDefaultPort(driver: DatabaseDriver | PluginManifest): number 
         return driver.default_port ?? 0;
     }
     switch (driver) {
-        case 'postgres':
-            return 5432;
         case 'mysql':
             return 3306;
+        case 'postgres':
+        case 'postgresql':
+            return 5432;
         case 'sqlite':
             return 0; // SQLite doesn't use ports
         default:
@@ -361,7 +370,7 @@ export function validateConnectionParams(
 
     // For remote drivers, host is required
     const local = capabilities != null ? isLocalDriver(capabilities) : params.driver === 'sqlite';
-    const isBuiltInSocketDriver = params.driver === 'mysql' || params.driver === 'postgres';
+    const isBuiltInSocketDriver = params.driver === 'mysql';
     const socketDestination =
         !params.k8s_enabled &&
         !params.ssm_enabled &&
@@ -437,10 +446,11 @@ export function getDriverLabel(driver: DatabaseDriver | PluginManifest): string 
         return driver.name;
     }
     switch (driver) {
-        case 'postgres':
-            return 'PostgreSQL';
         case 'mysql':
             return 'MySQL';
+        case 'postgres':
+        case 'postgresql':
+            return 'PostgreSQL';
         case 'sqlite':
             return 'SQLite';
         default:

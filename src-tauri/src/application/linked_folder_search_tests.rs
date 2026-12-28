@@ -211,7 +211,11 @@ fn test_search_depth_limit() {
     // One level deeper: 16 directories + file = 17 segments (exceeds MAX_RELATIVE_DEPTH)
     let too_deep_dir = allowed_dir.join("d16");
     fs::create_dir_all(&too_deep_dir).unwrap();
-    fs::write(too_deep_dir.join("too_deep.sql"), "SELECT 'DEPTH_TARGET';\n").unwrap();
+    fs::write(
+        too_deep_dir.join("too_deep.sql"),
+        "SELECT 'DEPTH_TARGET';\n",
+    )
+    .unwrap();
 
     let res = search_linked_folder_root("folder-1", root, "DEPTH_TARGET", false).unwrap();
     assert_eq!(res.matches.len(), 1);
@@ -255,10 +259,11 @@ fn test_search_cancellation() {
     fs::write(root.join("b.sql"), "SELECT 'CANCEL_TARGET';\n").unwrap();
 
     let checks = AtomicUsize::new(0);
-    let err = search_linked_folder_root_with_cancel("folder-1", root, "CANCEL_TARGET", false, || {
-        checks.fetch_add(1, Ordering::SeqCst) >= 2
-    })
-    .unwrap_err();
+    let err =
+        search_linked_folder_root_with_cancel("folder-1", root, "CANCEL_TARGET", false, || {
+            checks.fetch_add(1, Ordering::SeqCst) >= 2
+        })
+        .unwrap_err();
     assert_eq!(err, LINKED_SEARCH_CANCELLED);
 }
 

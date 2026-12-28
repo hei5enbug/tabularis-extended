@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     models::ConnectionParams,
-    service_platform::{restore_saved_secrets, SavedSecrets},
+    service_platform::{
+        restore_saved_secrets, HeadlessParamExpander, SavedSecrets, ServiceParamExpander,
+    },
     services::policy::ApprovalMode,
 };
 
@@ -319,6 +321,31 @@ async fn 저장된_연결의_키체인_비밀번호와_uri를_복원한다() {
 }
 
 #[tokio::test]
+async fn 팀_공유_연결은_앱_밖에서_자격증명_없이_접속하지_않는다() {
+    // given
+    let harness = Harness::new().await;
+    let path = harness.directory.0.join("connections.json");
+    let expander = HeadlessParamExpander::new(harness.directory.0.clone());
+    let mut params = saved_params();
+    params.save_in_keychain = Some(false);
+    let local = expander.expand(&params, "fixture").await;
+    persistence::update_connections_file(&path, |file| {
+        file.connections[0].managed_by = Some("team-share".into());
+        Ok(())
+    })
+    .unwrap();
+
+    // when
+    let shared = expander.expand(&params, "fixture").await;
+
+    // then
+    assert!(local.is_ok());
+    let error = shared.unwrap_err();
+    assert_eq!(error.code, ErrorCode::AuthRequired);
+    assert!(error.message.contains("shared with a team"));
+}
+
+#[tokio::test]
 async fn iam_인증과_없는_uri는_복원하지_않고_인증_필요로_끝낸다() {
     // given
     let secrets = |uri| {
@@ -441,7 +468,10 @@ async fn mcp_설정_갱신은_키체인_저장_상태와_비밀을_그대로_유
         Some("synthetic-passphrase")
     );
     assert_eq!(stored.extra["api_token"], "synthetic-token");
-    assert_eq!(on_disk["connections"][0]["params"]["save_in_keychain"], true);
+    assert_eq!(
+        on_disk["connections"][0]["params"]["save_in_keychain"],
+        true
+    );
     assert_eq!(
         on_disk["connections"][0]["params"]["connection_uri_in_keychain"],
         true

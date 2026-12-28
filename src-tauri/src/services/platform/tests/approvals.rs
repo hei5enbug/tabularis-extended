@@ -960,8 +960,8 @@ async fn 승인을_기다리는_동안_읽기전용이_켜지면_승인_뒤에�
 }
 
 #[tokio::test]
-async fn 승인을_기다리는_동안_연결을_수정하면_승인_뒤_connection_conflict로_끝나고_드라이버를_부르지_않는다()
-{
+async fn 승인을_기다리는_동안_연결을_수정하면_승인_뒤_connection_conflict로_끝나고_드라이버를_부르지_않는다(
+) {
     // given
     let harness = Harness::new().await;
     let saved = harness.connections.get("fixture").await.unwrap();

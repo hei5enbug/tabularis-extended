@@ -10,7 +10,7 @@ use crate::credential_cache;
 use crate::drivers::driver_trait::{DatabaseDriver, SqlDialect};
 use crate::drivers::registry as driver_registry;
 #[cfg(test)]
-use crate::drivers::{mysql, postgres, sqlite};
+use crate::drivers::{mysql, sqlite};
 use crate::heartbeat;
 use crate::keychain_utils;
 use crate::models::{ConnectionParams, K8sConnection, SshConnection};
@@ -22,6 +22,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 pub(crate) mod approval;
+mod connection_access;
 mod cooldown;
 mod database_scope;
 pub mod install;
@@ -29,6 +30,7 @@ mod keychain;
 mod output;
 pub mod preflight;
 pub mod protocol;
+mod result_pages;
 pub mod service_adapter;
 mod service_route;
 pub(crate) mod termination;
@@ -38,7 +40,10 @@ use database_scope::{reject_unsupported_database_override, select_listed_databas
 use keychain::{read_stored_secret, StoredSecret};
 use output::{OutputFormatError, ToolOutputFormat};
 use protocol::*;
+use result_pages::Paging;
 
+#[cfg(test)]
+mod connection_access_tests;
 #[cfg(test)]
 mod golden_tests;
 #[cfg(test)]
@@ -68,6 +73,8 @@ struct CallAudit {
     /// caller when it chose either one.
     effective_database: Option<String>,
     effective_schema: Option<String>,
+    preview_sql: Option<String>,
+    preview_stale: Option<bool>,
 }
 
 impl CallAudit {
@@ -85,6 +92,8 @@ impl CallAudit {
             approval_id: None,
             effective_database: None,
             effective_schema: None,
+            preview_sql: None,
+            preview_stale: None,
         }
     }
 }
@@ -107,62 +116,7 @@ fn config_dir() -> std::path::PathBuf {
 
 /// MCP-mode equivalent of `expand_ssh_connection_params` — no AppHandle needed.
 /// Loads SSH credentials from the config file and keychain directly.
-async fn expand_ssh_params_for_mcp(
-    params: &ConnectionParams,
-) -> Result<ConnectionParams, JsonRpcError> {
-    expand_ssh_params_for_mcp_in(&config_dir(), params).await
-}
-
-pub(crate) async fn expand_ssh_params_for_mcp_in(
-    profile: &std::path::Path,
-    params: &ConnectionParams,
-) -> Result<ConnectionParams, JsonRpcError> {
-    let mut expanded = params.clone();
-
-    if !params.ssh_enabled.unwrap_or(false) {
-        return Ok(expanded);
-    }
-
-    let ssh_id = match &params.ssh_connection_id {
-        Some(id) => id.clone(),
-        None => return Ok(expanded), // legacy inline SSH fields already present
-    };
-
-    let ssh_path = profile.join("ssh_connections.json");
-    if !ssh_path.exists() {
-        return Err(JsonRpcError {
-            code: -32000,
-            message: format!("SSH connection {} not found", ssh_id),
-            data: None,
-        });
-    }
-
-    let content = tokio::task::spawn_blocking({
-        let p = ssh_path.clone();
-        move || std::fs::read_to_string(p).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| JsonRpcError {
-        code: -32000,
-        message: e.to_string(),
-        data: None,
-    })?
-    .map_err(|e| JsonRpcError {
-        code: -32000,
-        message: e,
-        data: None,
-    })?;
-
-    let mut ssh: SshConnection = serde_json::from_str::<Vec<SshConnection>>(&content)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|s| s.id == ssh_id)
-        .ok_or_else(|| JsonRpcError {
-            code: -32000,
-            message: format!("SSH connection {} not found", ssh_id),
-            data: None,
-        })?;
-
+async fn hydrate_ssh_profile_for_mcp(ssh: &mut SshConnection) -> Result<(), JsonRpcError> {
     if ssh.auth_type.is_none() {
         ssh.auth_type = Some(
             if ssh
@@ -209,6 +163,115 @@ pub(crate) async fn expand_ssh_params_for_mcp_in(
             }
         }
     }
+    Ok(())
+}
+
+async fn expand_ssh_params_for_mcp(
+    params: &ConnectionParams,
+) -> Result<ConnectionParams, JsonRpcError> {
+    expand_ssh_params_for_mcp_in(&config_dir(), params).await
+}
+
+pub(crate) async fn expand_ssh_params_for_mcp_in(
+    profile: &std::path::Path,
+    params: &ConnectionParams,
+) -> Result<ConnectionParams, JsonRpcError> {
+    let mut expanded = params.clone();
+
+    if !params.ssh_enabled.unwrap_or(false) {
+        return Ok(expanded);
+    }
+
+    let ssh_id = match &params.ssh_connection_id {
+        Some(id) => id.clone(),
+        None => return Ok(expanded), // legacy inline SSH fields already present
+    };
+
+    let ssh_path = profile.join("ssh_connections.json");
+    if !ssh_path.exists() {
+        return Err(JsonRpcError {
+            code: -32000,
+            message: format!("SSH connection {} not found", ssh_id),
+            data: None,
+        });
+    }
+
+    let content = tokio::task::spawn_blocking({
+        let p = ssh_path.clone();
+        move || std::fs::read_to_string(p).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| JsonRpcError {
+        code: -32000,
+        message: e.to_string(),
+        data: None,
+    })?
+    .map_err(|e| JsonRpcError {
+        code: -32000,
+        message: e,
+        data: None,
+    })?;
+
+    let mut all_ssh = serde_json::from_str::<Vec<SshConnection>>(&content).unwrap_or_default();
+    let target_index = all_ssh
+        .iter()
+        .position(|s| s.id == ssh_id)
+        .ok_or_else(|| JsonRpcError {
+            code: -32000,
+            message: format!("SSH connection {} not found", ssh_id),
+            data: None,
+        })?;
+
+    // Same rule as for a managed connection: a local connection tunnelling
+    // through a shared SSH profile cannot get its secrets here either.
+    if let Some(managed_by) = &all_ssh[target_index].managed_by {
+        return Err(JsonRpcError {
+            code: -32000,
+            message: crate::managed::unavailable_outside_app_message(
+                managed_by,
+                &format!("SSH tunnel {}", all_ssh[target_index].name),
+            ),
+            data: None,
+        });
+    }
+
+    hydrate_ssh_profile_for_mcp(&mut all_ssh[target_index]).await?;
+    let jump_ids: Vec<String> = crate::application::tunnels::resolve_ssh_jump_chain(
+        Some(&all_ssh[target_index].id),
+        all_ssh[target_index].jump_host_id.as_deref(),
+        &all_ssh,
+    )
+    .map_err(|message| JsonRpcError {
+        code: -32000,
+        message,
+        data: None,
+    })?
+    .into_iter()
+    .map(|hop| hop.id)
+    .collect();
+
+    for hop_id in &jump_ids {
+        if let Some(hop_profile) = all_ssh.iter_mut().find(|s| &s.id == hop_id) {
+            hydrate_ssh_profile_for_mcp(hop_profile).await?;
+        }
+    }
+
+    let ssh = all_ssh[target_index].clone();
+    expanded.ssh_jump_chain = crate::application::tunnels::resolve_ssh_jump_chain(
+        Some(&ssh.id),
+        ssh.jump_host_id.as_deref(),
+        &all_ssh,
+    )
+    .map_err(|message| JsonRpcError {
+        code: -32000,
+        message,
+        data: None,
+    })?;
+    // MCP runs headless without the desktop/web askpass UI bridge; disable UI
+    // prompting so agent/unencrypted-key/saved-secret auth still proceeds.
+    for hop in &mut expanded.ssh_jump_chain {
+        hop.allow_passphrase_prompt = Some(false);
+    }
 
     expanded.ssh_host = Some(ssh.host);
     expanded.ssh_port = Some(ssh.port);
@@ -219,6 +282,7 @@ pub(crate) async fn expand_ssh_params_for_mcp_in(
     expanded.ssh_password = ssh.password;
     expanded.ssh_key_file = ssh.key_file;
     expanded.ssh_key_passphrase = ssh.key_passphrase;
+    expanded.ssh_allow_passphrase_prompt = Some(false);
 
     Ok(expanded)
 }
@@ -291,6 +355,14 @@ pub(crate) async fn expand_k8s_params_for_mcp_in(
     Ok(expanded)
 }
 
+pub(super) fn connection_not_found_error(conn_id: &str) -> JsonRpcError {
+    JsonRpcError {
+        code: -32000,
+        message: format!("Connection not found: {}", conn_id),
+        data: None,
+    }
+}
+
 fn find_connection(conn_id: &str) -> Result<crate::models::SavedConnection, JsonRpcError> {
     let config_path = paths::resolve_connections_path(&config_dir());
     let connections = persistence::load_connections(&config_path).map_err(|e| JsonRpcError {
@@ -302,18 +374,95 @@ fn find_connection(conn_id: &str) -> Result<crate::models::SavedConnection, Json
     connections
         .into_iter()
         .find(|c| c.id == conn_id || c.name.eq_ignore_ascii_case(conn_id))
-        .ok_or_else(|| JsonRpcError {
-            code: -32000,
-            message: format!("Connection not found: {}", conn_id),
-            data: None,
-        })
+        .ok_or_else(|| connection_not_found_error(conn_id))
+}
+
+/// Process-local RDS IAM token cache for MCP requests. RDS IAM tokens expire
+/// after 15 minutes; reusing them for 10 minutes avoids invoking the AWS CLI
+/// on every sequential query while invalidating automatically whenever the
+/// connection's host, port, username, region, or profile changes.
+const MCP_IAM_TOKEN_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+struct CachedMcpIamToken {
+    params: crate::rds_iam_auth::TokenCommandParams,
+    token: String,
+    issued_at: std::time::Instant,
+}
+
+fn mcp_iam_token_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, CachedMcpIamToken>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, CachedMcpIamToken>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+async fn get_or_generate_mcp_iam_token(
+    conn_id: &str,
+    cmd_params: crate::rds_iam_auth::TokenCommandParams,
+) -> Result<String, JsonRpcError> {
+    {
+        let guard = mcp_iam_token_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(conn_id) {
+            if entry.params == cmd_params && entry.issued_at.elapsed() < MCP_IAM_TOKEN_TTL {
+                return Ok(entry.token.clone());
+            }
+        }
+    }
+    let params_for_cli = cmd_params.clone();
+    let token = tokio::task::spawn_blocking(move || {
+        crate::rds_iam_auth::generate_rds_auth_token(
+            &params_for_cli,
+            None,
+            std::time::Duration::from_secs(30),
+        )
+    })
+    .await
+    .map_err(|e| JsonRpcError {
+        code: -32000,
+        message: e.to_string(),
+        data: None,
+    })?
+    .map_err(|e| JsonRpcError {
+        code: -32000,
+        message: e,
+        data: None,
+    })?;
+    mcp_iam_token_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            conn_id.to_string(),
+            CachedMcpIamToken {
+                params: cmd_params,
+                token: token.clone(),
+                issued_at: std::time::Instant::now(),
+            },
+        );
+    Ok(token)
 }
 
 /// Full connection resolution for MCP: DB password + SSH expansion + tunnel setup.
+/// `conn` is the connection as [`find_connection`] returned it for `conn_id`.
 async fn resolve_db_params(
+    mut conn: crate::models::SavedConnection,
     conn_id: &str,
+    config: &AppConfig,
 ) -> Result<(crate::models::SavedConnection, ConnectionParams), JsonRpcError> {
-    let mut conn = find_connection(conn_id)?;
+    connection_access::ensure_connection_enabled(&conn, config, conn_id)?;
+
+    // A managed connection (the team share) has no credentials in the
+    // keychain or the file: its source lives in the app, which this process is
+    // not. Say so, instead of failing authentication with a misleading error.
+    if let Some(managed_by) = &conn.managed_by {
+        return Err(JsonRpcError {
+            code: -32000,
+            message: crate::managed::unavailable_outside_app_message(managed_by, &conn.name),
+            data: None,
+        });
+    }
     crate::application::read_only::prepare_params(&mut conn.params);
 
     // A shared credential profile owns the login. Resolve it before the
@@ -369,6 +518,23 @@ async fn resolve_db_params(
                 conn.params.password = Some(p);
             }
         }
+    } else if iam_auth && crate::rds_iam_auth::is_auto_generate_enabled(&conn.params) {
+        if conn.params.iam_prompt_mfa.unwrap_or(false) {
+            return Err(JsonRpcError {
+                code: -32000,
+                message: "AWS RDS IAM connection requires an interactive MFA code and cannot be opened headlessly by MCP.".to_string(),
+                data: None,
+            });
+        }
+        let cmd_params = crate::rds_iam_auth::TokenCommandParams {
+            host: conn.params.host.clone().unwrap_or_default(),
+            port: conn.params.port.unwrap_or(3306),
+            username: conn.params.username.clone().unwrap_or_default(),
+            region: conn.params.iam_aws_region.clone(),
+            profile: conn.params.iam_aws_profile.clone(),
+        };
+        let token = get_or_generate_mcp_iam_token(&conn.id, cmd_params).await?;
+        conn.params.password = Some(token);
     } else if iam_auth && conn.params.save_in_keychain.unwrap_or(false) {
         log::warn!(
             "MCP: connection {} has use_iam_auth=true; ignoring any password stored in the keychain. A fresh RDS auth token must be supplied on every connect.",
@@ -448,7 +614,7 @@ pub(crate) async fn register_drivers_for_mcp() {
 async fn resolve_db_driver(
     conn_id: &str,
     database: Option<&Value>,
-    active_ids: Option<&[String]>,
+    config: &AppConfig,
 ) -> Result<
     (
         crate::models::SavedConnection,
@@ -457,8 +623,30 @@ async fn resolve_db_driver(
     ),
     JsonRpcError,
 > {
-    let (conn, mut db_params) = resolve_db_params(conn_id).await?;
-    let driver = resolve_driver_for_params(&mut db_params, database, active_ids).await?;
+    resolve_loaded_db_driver(find_connection(conn_id)?, conn_id, database, config).await
+}
+
+/// [`resolve_db_driver`] for a connection that is already loaded.
+async fn resolve_loaded_db_driver(
+    conn: crate::models::SavedConnection,
+    conn_id: &str,
+    database: Option<&Value>,
+    config: &AppConfig,
+) -> Result<
+    (
+        crate::models::SavedConnection,
+        ConnectionParams,
+        Arc<dyn DatabaseDriver>,
+    ),
+    JsonRpcError,
+> {
+    let (conn, mut db_params) = resolve_db_params(conn, conn_id, config).await?;
+    let driver = resolve_driver_for_params(
+        &mut db_params,
+        database,
+        config.active_external_drivers.as_deref(),
+    )
+    .await?;
     Ok((conn, db_params, driver))
 }
 
@@ -553,8 +741,22 @@ async fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
     let id = req.id.clone();
     let result = match req.method.as_str() {
         "initialize" => handle_initialize(req.params),
-        "resources/list" => handle_list_resources().await,
-        "resources/read" => handle_read_resource(req.params).await,
+        "resources/list" => match config::load_trusted_config_from_disk() {
+            Ok(cfg) => handle_list_resources(&cfg).await,
+            Err(message) => Err(JsonRpcError {
+                code: -32000,
+                message,
+                data: None,
+            }),
+        },
+        "resources/read" => match config::load_trusted_config_from_disk() {
+            Ok(cfg) => handle_read_resource(req.params, &cfg).await,
+            Err(message) => Err(JsonRpcError {
+                code: -32000,
+                message,
+                data: None,
+            }),
+        },
         "tools/list" => handle_list_tools(&config::load_config_from_disk())
             .map(service_route::advertise_timeout),
         "tools/call" => handle_call_tool(req.params).await,
@@ -578,7 +780,15 @@ async fn handle_request(req: JsonRpcRequest) -> Option<JsonRpcResponse> {
     })
 }
 
+/// Drops every paged result this process still holds when the server stops.
+pub(crate) fn release_paged_results() {
+    result_pages::release_all();
+}
+
 fn handle_initialize(params: Option<Value>) -> Result<Value, JsonRpcError> {
+    // A new session starts without the handles of the one before it.
+    result_pages::release_all();
+
     // Capture client name for the audit log session metadata. Best-effort:
     // if parsing fails we still complete the handshake.
     if let Some(p) = &params {
@@ -606,7 +816,7 @@ fn handle_initialize(params: Option<Value>) -> Result<Value, JsonRpcError> {
     Ok(serde_json::to_value(result).unwrap())
 }
 
-async fn handle_list_resources() -> Result<Value, JsonRpcError> {
+async fn handle_list_resources(config: &AppConfig) -> Result<Value, JsonRpcError> {
     let config_path = paths::resolve_connections_path(&paths::get_app_config_dir());
     let connections = persistence::load_connections(&config_path).map_err(|e| JsonRpcError {
         code: -32000,
@@ -614,32 +824,17 @@ async fn handle_list_resources() -> Result<Value, JsonRpcError> {
         data: None,
     })?;
 
-    let mut resources = Vec::new();
-
-    // Add connection list resource
-    resources.push(Resource {
-        uri: "tabularis://connections".to_string(),
-        name: "Connections List".to_string(),
-        description: Some("List of all configured database connections".to_string()),
-        mime_type: Some("application/json".to_string()),
-    });
-
-    // Add schema resources for each connection
-    for conn in connections {
-        resources.push(Resource {
-            uri: format!("tabularis://{}/schema", conn.id),
-            name: format!("Schema: {}", conn.name),
-            description: Some(format!("Database schema for {}", conn.name)),
-            mime_type: Some("application/json".to_string()),
-        });
-    }
+    let resources = connection_access::build_resources(&connections, config);
 
     Ok(json!({
         "resources": resources
     }))
 }
 
-async fn handle_read_resource(params: Option<Value>) -> Result<Value, JsonRpcError> {
+async fn handle_read_resource(
+    params: Option<Value>,
+    config: &AppConfig,
+) -> Result<Value, JsonRpcError> {
     let params = params.ok_or(JsonRpcError {
         code: -32602,
         message: "Missing params".to_string(),
@@ -661,24 +856,11 @@ async fn handle_read_resource(params: Option<Value>) -> Result<Value, JsonRpcErr
                 data: None,
             })?;
 
-        let safe_list: Vec<_> = connections
-            .iter()
-            .map(|c| {
-                json!({
-                    "id": c.id,
-                    "name": c.name,
-                    "driver": c.params.driver,
-                    "host": c.params.host,
-                    "database": c.params.database
-                })
-            })
-            .collect();
-
         return Ok(json!({
             "contents": [{
                 "uri": uri,
                 "mime_type": "application/json",
-                "text": serde_json::to_string_pretty(&safe_list).unwrap()
+                "text": connection_access::connections_resource_json(&connections, config)
             }]
         }));
     }
@@ -697,9 +879,7 @@ async fn handle_read_resource(params: Option<Value>) -> Result<Value, JsonRpcErr
 
         // Resolve through the same path as the tools so keychain passwords and
         // SSH tunnels are applied — not just the raw saved params.
-        let active_ids = config::load_config_from_disk().active_external_drivers;
-        let (_conn, params, driver) =
-            resolve_db_driver(conn_id, None, active_ids.as_deref()).await?;
+        let (_conn, params, driver) = resolve_db_driver(conn_id, None, config).await?;
         let schema = resolve_default_schema(&driver, None);
         let tables = driver
             .get_tables(&params, schema)
@@ -731,7 +911,7 @@ async fn handle_read_resource(params: Option<Value>) -> Result<Value, JsonRpcErr
 
 fn handle_list_tools(config: &AppConfig) -> Result<Value, JsonRpcError> {
     let default_output_format = ToolOutputFormat::from_config(config).as_str();
-    let tools = vec![
+    let mut tools = vec![
         Tool {
             name: "list_connections".to_string(),
             description: Some("List all saved database connections".to_string()),
@@ -796,12 +976,14 @@ fn handle_list_tools(config: &AppConfig) -> Result<Value, JsonRpcError> {
                     "limit": { "type": "integer", "description": "Maximum number of rows to return (default: 100). If the query already contains a LIMIT clause smaller than this value, the query's LIMIT takes precedence." },
                     "database": database_schema(),
                     "schema": { "type": "string", "description": "Schema to run the query in (optional). The result then also reports the effective database and schema." },
+                    "page_size": { "type": "integer", "minimum": 1, "maximum": result_pages::MAX_PAGE_ROWS, "description": format!("Return a read result in pages of this many rows (optional). The query runs once and keeps up to 'limit' rows (at most {}); if they don't fit on one page, the reply has a handle to read the others with {}.", result_pages::MAX_SNAPSHOT_ROWS, result_pages::FETCH_TOOL) },
                     "output_format": output_format_schema(default_output_format)
                 },
                 "required": ["connection_id", "query"]
             }),
         },
     ];
+    tools.extend(result_pages::tools(default_output_format));
 
     Ok(json!({
         "tools": tools
@@ -810,7 +992,8 @@ fn handle_list_tools(config: &AppConfig) -> Result<Value, JsonRpcError> {
 
 async fn handle_call_tool(params: Option<Value>) -> Result<Value, JsonRpcError> {
     let start = std::time::Instant::now();
-    let app_config = config::load_config_from_disk();
+    let trusted_config = config::load_trusted_config_from_disk();
+    let app_config = trusted_config.as_ref().cloned().unwrap_or_default();
     let audit_enabled = app_config
         .ai_audit_enabled
         .unwrap_or(DEFAULT_AI_AUDIT_ENABLED);
@@ -848,7 +1031,14 @@ async fn handle_call_tool(params: Option<Value>) -> Result<Value, JsonRpcError> 
         .cloned();
 
     let mut audit = CallAudit::for_tool(&name);
-    let result = dispatch_tool(&name, args.as_ref(), &app_config, &session_id, &mut audit).await;
+    let result = match trusted_config {
+        Ok(ref cfg) => dispatch_tool(&name, args.as_ref(), cfg, &session_id, &mut audit).await,
+        Err(message) => Err(JsonRpcError {
+            code: -32000,
+            message,
+            data: None,
+        }),
+    };
 
     match &result {
         Ok(_) => {
@@ -899,6 +1089,8 @@ fn emit_audit(
         error: audit.error.clone(),
         client_hint: client_hint.clone(),
         approval_id: audit.approval_id.clone(),
+        preview_sql: audit.preview_sql.clone(),
+        preview_stale: audit.preview_stale,
     };
     if let Err(e) = ai_activity::append_and_rotate(&event, max_entries) {
         eprintln!("[MCP] Failed to write audit log: {}", e);
@@ -915,7 +1107,7 @@ async fn dispatch_tool(
     match name {
         "list_connections" => {
             let format = requested_output_format(args, config)?;
-            tool_list_connections(audit, format).await
+            tool_list_connections(config, audit, format).await
         }
         "list_databases" => {
             let args = require_args(args)?;
@@ -936,6 +1128,16 @@ async fn dispatch_tool(
             let args = require_args(args)?;
             let format = requested_output_format(Some(args), config)?;
             tool_run_query(args, config, session_id, audit, format).await
+        }
+        result_pages::FETCH_TOOL => {
+            let args = require_args(args)?;
+            let format = requested_output_format(Some(args), config)?;
+            result_pages::tool_fetch_result_page(args, config, audit, format)
+        }
+        result_pages::CLOSE_TOOL => {
+            let args = require_args(args)?;
+            let format = requested_output_format(Some(args), config)?;
+            result_pages::tool_close_result(args, audit, format)
         }
         _ => Err(JsonRpcError {
             code: -32601,
@@ -1073,6 +1275,7 @@ fn tool_result<T: Serialize>(value: &T, format: ToolOutputFormat) -> Result<Valu
 }
 
 async fn tool_list_connections(
+    config: &AppConfig,
     _audit: &mut CallAudit,
     format: ToolOutputFormat,
 ) -> Result<Value, JsonRpcError> {
@@ -1083,20 +1286,7 @@ async fn tool_list_connections(
         data: None,
     })?;
 
-    let list: Vec<_> = connections
-        .iter()
-        .map(|c| {
-            json!({
-                "id": c.id,
-                "name": c.name,
-                "driver": c.params.driver,
-                "host": c.params.host,
-                "database": c.params.database.as_vec()
-            })
-        })
-        .collect();
-
-    tool_result(&json!(list), format)
+    connection_access::connections_tool_result(&connections, config, format)
 }
 
 /// The `database` argument of a tool call, if the caller named one.
@@ -1126,12 +1316,8 @@ async fn tool_list_tables(
 
     let database = database_arg(args);
     audit.database = database.map(str::to_string);
-    let (conn, db_params, driver) = resolve_db_driver(
-        conn_id,
-        args.get("database"),
-        config.active_external_drivers.as_deref(),
-    )
-    .await?;
+    let (conn, db_params, driver) =
+        resolve_db_driver(conn_id, args.get("database"), config).await?;
     audit.connection_name = Some(conn.name.clone());
 
     let effective_schema = resolve_default_schema(&driver, schema);
@@ -1168,8 +1354,7 @@ async fn tool_list_databases(
 
     audit.connection_id = Some(conn_id.to_string());
 
-    let (conn, db_params, driver) =
-        resolve_db_driver(conn_id, None, config.active_external_drivers.as_deref()).await?;
+    let (conn, db_params, driver) = resolve_db_driver(conn_id, None, config).await?;
     audit.connection_name = Some(conn.name.clone());
 
     let databases = driver
@@ -1213,12 +1398,8 @@ async fn tool_describe_table(
 
     let database = database_arg(args);
     audit.database = database.map(str::to_string);
-    let (conn, db_params, driver) = resolve_db_driver(
-        conn_id,
-        args.get("database"),
-        config.active_external_drivers.as_deref(),
-    )
-    .await?;
+    let (conn, db_params, driver) =
+        resolve_db_driver(conn_id, args.get("database"), config).await?;
     audit.connection_name = Some(conn.name.clone());
 
     let effective_schema = resolve_default_schema(&driver, schema);
@@ -1284,7 +1465,11 @@ async fn tool_run_query(
 
     let timeout_ms = service_route::timeout_ms(args)?;
     let requested_limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(100);
-    let max_rows = requested_limit as u32;
+    let paging = Paging::from_arguments(args)?;
+    let max_rows = match &paging {
+        Some(paging) => paging.rows_to_read(),
+        None => requested_limit as u32,
+    };
 
     audit.connection_id = Some(conn_id.to_string());
     audit.query = Some(query.to_string());
@@ -1293,12 +1478,17 @@ async fn tool_run_query(
     audit.query_kind = Some(ai_activity::classify_query_kind(query).to_string());
 
     let schema = args.get("schema").and_then(|v| v.as_str());
-    let (conn, mut db_params) = resolve_db_params(conn_id).await?;
+    let database = database_arg(args);
+    audit.database = database.map(str::to_string);
+    let conn = find_connection(conn_id)?;
+    // Copied before resolving, which adds secrets to the saved settings, and
+    // from the same load, so the pages are tied to the connection the query
+    // runs on. An edit made from here on is noticed on the next fetch.
+    let paging = paging.map(|paging| (paging, result_pages::Source::new(&conn, database, config)));
+    let (conn, mut db_params) = resolve_db_params(conn, conn_id, config).await?;
     audit.connection_name = Some(conn.name.clone());
     let driver =
         registered_driver(&db_params.driver, config.active_external_drivers.as_deref()).await?;
-    let database = database_arg(args);
-    audit.database = database.map(str::to_string);
     // File, folder and single-database drivers reject the name before any driver access.
     reject_unsupported_database_override(database, &driver.manifest().capabilities)?;
 
@@ -1309,8 +1499,9 @@ async fn tool_run_query(
             kind,
         )
     };
-    // Only the "all" mode asks before a read.
-    if approval_for("select") != QueryApproval::Required {
+    // Only the "all" mode asks before a read. A paged read keeps its own rows
+    // for the later pages, so it runs below.
+    if paging.is_none() && approval_for("select") != QueryApproval::Required {
         audit.query_kind = Some(
             ai_activity::classify_query_kind_for_capabilities(
                 query,
@@ -1358,6 +1549,8 @@ async fn tool_run_query(
     audit.query_kind = Some(kind.to_string());
 
     // Read-only enforcement (fail-closed: unknown counts as write).
+    // A temporary write grant belongs to one UI window. This tool never enters
+    // that scope, so MCP and in-app AI tool calls stay on the saved policy.
     crate::application::read_only::validate_kind(&db_params, &capabilities, kind).map_err(
         |message| {
             audit.status = "blocked_readonly".to_string();
@@ -1380,12 +1573,20 @@ async fn tool_run_query(
         });
     }
 
+    if let Some((paging, _)) = &paging {
+        paging.ensure_read(kind)?;
+    }
+
     let approval = approval_for(kind);
 
     // What will run, and what it was classified as. An edit made during
     // approval replaces both, so the two never describe different texts.
     let mut effective_query: String = query.to_string();
     let mut effective_kind = kind;
+
+    // Tracks whether a freshly loaded on-disk config adds read-only restrictions
+    // after a blocking approval wait. Never weakens the starting `config`.
+    let mut reloaded_readonly = false;
 
     if approval == QueryApproval::Required {
         // Fail fast if the GUI is not running — otherwise we'd queue a
@@ -1465,7 +1666,33 @@ async fn tool_run_query(
         .await
         {
             Ok(PollOutcome::Decided(decision)) => {
+                audit.preview_sql = decision.preview_sql;
+                audit.preview_stale = decision.preview_stale;
                 if decision.decision == "approve" {
+                    // Re-verify policy from disk in case the connection was disabled
+                    // or flipped read-only while the approval prompt was waiting.
+                    // Keep the original `config` as well so re-checking can only
+                    // add restrictions and cannot drop in-memory settings.
+                    let reloaded_config =
+                        config::load_trusted_config_from_disk().map_err(|message| {
+                            audit.status = "error".to_string();
+                            audit.error = Some(message.clone());
+                            JsonRpcError {
+                                code: -32000,
+                                message,
+                                data: None,
+                            }
+                        })?;
+                    connection_access::ensure_connection_enabled(&conn, &reloaded_config, conn_id)
+                        .map_err(|err| {
+                            audit.status = "error".to_string();
+                            audit.error = Some(err.message.clone());
+                            err
+                        })?;
+                    reloaded_readonly = config::is_connection_readonly(&reloaded_config, &conn.id);
+                    let is_readonly_after_approval =
+                        config::is_connection_readonly(config, &conn.id) || reloaded_readonly;
+
                     if let Some(edited) = decision
                         .edited_query
                         .as_deref()
@@ -1488,8 +1715,7 @@ async fn tool_run_query(
                         audit.query = Some(effective_query.clone());
                         audit.query_kind = Some(new_kind.to_string());
 
-                        if config::is_connection_readonly(config, &conn.id) && new_kind != "select"
-                        {
+                        if is_readonly_after_approval && new_kind != "select" {
                             audit.status = "blocked_readonly".to_string();
                             let msg = readonly_refusal("Edited query", new_kind);
                             audit.error = Some(msg.clone());
@@ -1499,6 +1725,15 @@ async fn tool_run_query(
                                 data: None,
                             });
                         }
+                    } else if is_readonly_after_approval && effective_kind != "select" {
+                        audit.status = "blocked_readonly".to_string();
+                        let msg = readonly_refusal("Query", effective_kind);
+                        audit.error = Some(msg.clone());
+                        return Err(JsonRpcError {
+                            code: -32000,
+                            message: msg,
+                            data: None,
+                        });
                     }
                 } else {
                     let reason = decision
@@ -1564,10 +1799,17 @@ async fn tool_run_query(
                 data: None,
             }
         })?;
+    if let Some((paging, _)) = &paging {
+        paging.ensure_read(effective_kind)?;
+    }
+    let skip_read_only_transaction = conn.params.driver == "mysql"
+        && conn.params.mcp_skip_read_only_transaction.unwrap_or(false)
+        && effective_kind == "select";
     let run_read_only =
         crate::application::read_only::connection_is_read_only(&db_params, &capabilities)
             || config::is_connection_readonly(config, &conn.id)
-            || approval == QueryApproval::ProtectedRead;
+            || reloaded_readonly
+            || (approval == QueryApproval::ProtectedRead && !skip_read_only_transaction);
     let execution = async {
         if run_read_only {
             driver
@@ -1597,6 +1839,9 @@ async fn tool_run_query(
         data: None,
     })?;
 
+    if let Some((paging, source)) = paging {
+        return paging.first_page(source, result, audit, format);
+    }
     audit.rows = Some(result.rows.len());
 
     tool_result_reporting(&result, "result", args, audit, format)

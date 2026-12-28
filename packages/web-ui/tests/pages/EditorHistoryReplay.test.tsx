@@ -283,6 +283,7 @@ describe('history recording on a plain (non-opted-in) PostgreSQL connection', ()
             null,
             message,
             undefined,
+            consoleTab().connectionId,
         );
     });
 

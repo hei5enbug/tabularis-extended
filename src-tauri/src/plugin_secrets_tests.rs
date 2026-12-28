@@ -76,6 +76,7 @@ fn saved_connection(driver: &str, keys: &[&str]) -> SavedConnection {
         environment: None,
         revision: crate::models::INITIAL_REVISION,
         managed: false,
+        managed_by: None,
     }
 }
 

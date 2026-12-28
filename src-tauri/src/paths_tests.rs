@@ -43,9 +43,12 @@ fn default_dirs_never_resolve_to_the_official_profile_folder() {
     ] {
         assert!(
             dir.components()
-                .all(|part| part.as_os_str() != "tabularis" && part.as_os_str() != "com.debba.tabularis"),
+                .all(|part| part.as_os_str() != "tabularis"
+                    && part.as_os_str() != "com.debba.tabularis"),
             "{dir:?} points at the official profile"
         );
-        assert!(dir.components().any(|part| part.as_os_str() == "tabularis-extended"));
+        assert!(dir
+            .components()
+            .any(|part| part.as_os_str() == "tabularis-extended"));
     }
 }

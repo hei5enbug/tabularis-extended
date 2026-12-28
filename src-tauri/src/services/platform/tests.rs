@@ -290,6 +290,8 @@ async fn pending(approvals: &ServiceApprovals) -> crate::ai_approval::PendingApp
 }
 fn decision(id: &str, approve: bool) -> crate::ai_approval::ApprovalDecision {
     crate::ai_approval::ApprovalDecision {
+        preview_sql: None,
+        preview_stale: None,
         approval_id: id.into(),
         decided_at: chrono::Utc::now().to_rfc3339(),
         decision: if approve { "approve" } else { "deny" }.into(),

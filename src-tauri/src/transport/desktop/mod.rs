@@ -13,11 +13,11 @@ pub mod config;
 pub mod connection_appearance;
 pub mod connection_import_commands;
 pub mod connection_window;
-pub mod data_files;
-pub mod driver_remap;
 #[cfg(test)]
 mod connection_window_tests;
+pub mod data_files;
 pub mod database_backup;
+pub mod driver_remap;
 pub mod dump_commands;
 #[cfg(feature = "e2e-testing")]
 pub mod e2e_dialog_mock;
@@ -35,16 +35,17 @@ pub mod profile_import;
 pub mod proxy;
 pub mod query_history;
 pub mod runtime;
-pub mod service_commands;
-pub mod service_gui;
 pub mod sandbox_protocol;
 pub mod saved_queries;
 pub mod schema_notes;
+pub mod service_commands;
+pub mod service_gui;
 pub mod sql_file;
 pub mod sqlite_database;
 pub mod storage_location;
 pub mod system_theme;
 pub mod task_manager;
+pub mod team_share;
 #[cfg(test)]
 mod tests;
 pub mod theme_commands;
@@ -86,6 +87,7 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
         crate::ssh_tunnel::stop_all_tunnels();
         crate::proxy::stop_all_forwards();
         crate::ssm_tunnel::stop_all_tunnels();
+        crate::docker_relay::stop_all_relays();
         crate::k8s_tunnel::stop_all_tunnels();
     });
     let run_shutdown_hooks = shutdown_hooks.clone();
@@ -238,18 +240,17 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             // `postgresql` plugin when a `postgres` connection exists). Spawned,
             // not `block_on`, so a slow or failed registry fetch never delays
             // window creation — same pattern as the health-check spawn below.
-            // See `.github/planning/postgres-plugin-force-install.md`.
-            for (builtin_id, plugin_id) in crate::plugins::force_install::MIGRATABLE_DRIVERS {
-                let handle = app.handle().clone();
-                let builtin_id = builtin_id.to_string();
-                let plugin_id = plugin_id.to_string();
+            // The web server and `--mcp` run the same function from bootstrap.
+            {
+                let runtime = app.state::<crate::runtime::RuntimeContext>().inner().clone();
+                let cache = app
+                    .state::<std::sync::Arc<crate::connection_cache::ConnectionCache>>()
+                    .inner()
+                    .clone();
                 tauri::async_runtime::spawn(async move {
-                    crate::transport::desktop::plugins::force_install::ensure_plugin_installed_if_needed(
-                        &handle,
-                        &builtin_id,
-                        &plugin_id,
-                    )
-                    .await;
+                    crate::plugins::force_install::ensure_replacement_plugins(&runtime).await;
+                    // The install step may have moved connections on disk.
+                    cache.invalidate();
                 });
             }
 
@@ -376,6 +377,18 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
                 tauri::WindowEvent::CloseRequested { .. } => {
                     window_placement::persist(window);
                 }
+                // The main window adds items to the macOS menu bar, and their click
+                // handlers run in its webview. Once that webview is gone the items do
+                // nothing, so the app falls back to the default menu.
+                #[cfg(target_os = "macos")]
+                tauri::WindowEvent::Destroyed => {
+                    let app = window.app_handle();
+                    let restored =
+                        tauri::menu::Menu::default(app).and_then(|menu| app.set_menu(menu));
+                    if let Err(e) = restored {
+                        log::warn!("Failed to restore the default menu: {}", e);
+                    }
+                }
                 _ => {}
             }
         })
@@ -402,6 +415,7 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             commands::save_keybindings,
             commands::test_connection,
             commands::open_saved_connection,
+            commands::respond_iam_mfa_prompt,
             commands::list_databases,
             commands::save_connection,
             sqlite_database::create_sqlite_file,
@@ -425,6 +439,7 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             commands::update_ssh_connection,
             commands::delete_ssh_connection,
             commands::test_ssh_connection,
+            commands::list_docker_containers,
             askpass::respond_ssh_askpass,
             // K8s Connections
             commands::get_k8s_connections,
@@ -493,11 +508,20 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             commands::execute_query,
             commands::execute_plugin_read_only_query,
             commands::execute_query_batch,
+            commands::execute_transactional_batch,
+            commands::cancel_transactional_batch,
             commands::release_query_session,
+            commands::commit_query_session,
+            commands::rollback_query_session,
+            commands::get_open_transactions,
             commands::get_server_now,
             commands::explain_query_plan,
             commands::preview_dml_changes,
+            commands::preview_delete_impact,
             commands::count_query,
+            commands::grant_temporary_writes,
+            commands::lock_temporary_writes,
+            commands::temporary_write_status,
             commands::cancel_query,
             commands::get_views,
             commands::get_view_definition,
@@ -570,6 +594,13 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             storage_location::reset_storage_location,
             storage_location::open_storage_location,
             storage_location::get_app_data_dir,
+            team_share::get_team_share_status,
+            team_share::setup_team_share,
+            team_share::unlock_team_share,
+            team_share::lock_team_share,
+            team_share::sync_team_share,
+            team_share::disable_team_share,
+            team_share::set_connections_shared,
             ui_state_commands::get_ui_state,
             ui_state_commands::set_ui_state,
             ui_state_commands::delete_ui_state,
@@ -617,6 +648,8 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             chatgpt::open_chatgpt_usage,
             // Clipboard Import
             clipboard_import::execute_clipboard_import,
+            clipboard_import::preview_xlsx_import,
+            clipboard_import::execute_xlsx_import,
             ai_commands::get_ai_schema_context,
             commands::get_schema_snapshot,
             // DDL generation
@@ -653,6 +686,11 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             commands::drop_db_user,
             commands::set_db_user_password,
             commands::apply_db_user_privileges,
+            // Server sessions
+            commands::list_server_sessions,
+            commands::list_server_session_waits,
+            commands::cancel_server_session,
+            commands::terminate_server_session,
             // MCP
             mcp::install::get_mcp_status,
             mcp::install::install_mcp_config,
@@ -666,6 +704,7 @@ pub fn run(args: crate::cli::Args, log_buffer: crate::logger::SharedLogBuffer) {
             ai_commands::export_ai_session_as_notebook,
             ai_commands::list_pending_approvals,
             ai_commands::decide_pending_approval,
+            ai_commands::preview_pending_approval,
             // Themes
             theme_packages::commands::preview_theme_document,
             theme_packages::commands::preview_local_theme_package,

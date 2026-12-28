@@ -89,6 +89,7 @@ async fn large_query_exports_stream_through_disk_backed_single_use_downloads() {
                 environment: None,
                 revision: crate::models::INITIAL_REVISION,
                 managed: false,
+                managed_by: None,
             }],
             ..Default::default()
         },
@@ -344,6 +345,7 @@ async fn save_sqlite_connection(
                 environment: None,
                 managed: false,
                 revision: crate::models::INITIAL_REVISION,
+                managed_by: None,
             }],
             ..Default::default()
         },

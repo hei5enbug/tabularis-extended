@@ -156,6 +156,7 @@ impl ProfileConnections {
                 environment: None,
                 revision: crate::models::INITIAL_REVISION,
                 managed: false,
+                managed_by: None,
             };
             let mut record = serde_json::to_value(&connection)
                 .map_err(|_| failure(ErrorCode::InvalidArgument))?;
@@ -667,7 +668,8 @@ fn checked_params(
         } else if matches!(
             key.as_str(),
             "endpoint" | "auth_mode" | "auth_source" | "tenant_id" | "client_id"
-        ) || (driver_owns_entra && matches!(key.as_str(), "entra_object_id" | "azure_cli_path"))
+        ) || (driver_owns_entra
+            && matches!(key.as_str(), "entra_object_id" | "azure_cli_path"))
         {
             extra.insert(key.clone(), value.clone());
         } else {
@@ -687,7 +689,8 @@ fn checked_params(
                 | "client_id"
                 | "trust_server_certificate"
                 | "integrated"
-        ) || (driver_owns_entra && matches!(key.as_str(), "entra_object_id" | "azure_cli_path"));
+        ) || (driver_owns_entra
+            && matches!(key.as_str(), "entra_object_id" | "azure_cli_path"));
         let definition = definitions.iter().find(|definition| definition.key == *key);
         if !fixed && definition.is_none() {
             return Err(failure(ErrorCode::InvalidArgument));

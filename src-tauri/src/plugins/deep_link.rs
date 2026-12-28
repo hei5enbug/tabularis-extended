@@ -81,7 +81,10 @@ pub fn parse_install_url(raw: &str) -> Option<PluginInstallRequest> {
     };
     let action = host.map(str::to_string).unwrap_or_else(action_from_path);
     if action != "install" {
-        log::debug!("Ignoring tabularis-extended:// URL with unknown action: {}", raw);
+        log::debug!(
+            "Ignoring tabularis-extended:// URL with unknown action: {}",
+            raw
+        );
         return None;
     }
 
@@ -149,9 +152,10 @@ mod tests {
 
     #[test]
     fn parses_canonical_install_url() {
-        let req =
-            parse_install_url("tabularis-extended://install/duckdb?version=0.2.0&registry=https%3A%2F%2Fr.example")
-                .expect("valid URL");
+        let req = parse_install_url(
+            "tabularis-extended://install/duckdb?version=0.2.0&registry=https%3A%2F%2Fr.example",
+        )
+        .expect("valid URL");
         assert_eq!(req.slug, "duckdb");
         assert_eq!(req.version.as_deref(), Some("0.2.0"));
         assert_eq!(req.registry.as_deref(), Some("https://r.example"));
@@ -228,7 +232,8 @@ mod tests {
         assert_eq!(req.slug, "duckdb");
         assert!(req.version.is_none());
 
-        let req = parse_install_url("tabularis-extended:install/duckdb?version=1.2.3").expect("valid URL");
+        let req = parse_install_url("tabularis-extended:install/duckdb?version=1.2.3")
+            .expect("valid URL");
         assert_eq!(req.slug, "duckdb");
         assert_eq!(req.version.as_deref(), Some("1.2.3"));
     }

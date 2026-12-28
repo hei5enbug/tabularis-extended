@@ -10,7 +10,7 @@ fn every_tool_advertises_optional_json_or_toon_output() {
     let result = handle_list_tools(&AppConfig::default()).expect("tool discovery should succeed");
     let tools = result["tools"].as_array().expect("tools must be an array");
 
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 7);
     for tool in tools {
         let output_format = &tool["inputSchema"]["properties"]["output_format"];
         assert_eq!(output_format["type"], "string");
@@ -157,21 +157,6 @@ async fn list_databases_unknown_connection_errors() {
 /// driver types — not a mock — so a manifest change on any of them would
 /// actually be caught here.
 #[test]
-fn resolve_default_schema_defaults_postgres_to_public() {
-    let driver: Arc<dyn DatabaseDriver> = Arc::new(postgres::PostgresDriver::new());
-    assert_eq!(resolve_default_schema(&driver, None), Some("public"));
-}
-
-#[test]
-fn resolve_default_schema_prefers_a_caller_supplied_schema_on_postgres() {
-    let driver: Arc<dyn DatabaseDriver> = Arc::new(postgres::PostgresDriver::new());
-    assert_eq!(
-        resolve_default_schema(&driver, Some("analytics")),
-        Some("analytics"),
-    );
-}
-
-#[test]
 fn resolve_default_schema_passes_through_unchanged_on_non_postgres_drivers() {
     let mysql: Arc<dyn DatabaseDriver> = Arc::new(mysql::MysqlDriver::new());
     assert_eq!(resolve_default_schema(&mysql, None), None);
@@ -236,11 +221,51 @@ async fn resolve_driver_for_params_does_not_retry_on_a_registered_drivers_own_fa
 fn 구형_run_query_관문은_세미콜론_없는_연결_문장을_읽기로_통과시키지_않는다() {
     // given
     let keywords = [
-        "INSERT", "UPDATE", "DELETE", "MERGE", "UPSERT", "REPLACE", "TRUNCATE", "CREATE", "ALTER",
-        "DROP", "RENAME", "GRANT", "REVOKE", "DENY", "EXEC", "EXECUTE", "CALL", "DECLARE", "SET",
-        "BEGIN", "COMMIT", "ROLLBACK", "SAVE", "USE", "BACKUP", "RESTORE", "DBCC", "KILL",
-        "SHUTDOWN", "RECONFIGURE", "BULK", "OPENROWSET", "OPENDATASOURCE", "OPENQUERY", "WAITFOR",
-        "GO", "COPY", "VACUUM", "LOCK", "LOAD", "ATTACH", "DETACH", "PRAGMA", "HANDLER", "IMPORT",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "MERGE",
+        "UPSERT",
+        "REPLACE",
+        "TRUNCATE",
+        "CREATE",
+        "ALTER",
+        "DROP",
+        "RENAME",
+        "GRANT",
+        "REVOKE",
+        "DENY",
+        "EXEC",
+        "EXECUTE",
+        "CALL",
+        "DECLARE",
+        "SET",
+        "BEGIN",
+        "COMMIT",
+        "ROLLBACK",
+        "SAVE",
+        "USE",
+        "BACKUP",
+        "RESTORE",
+        "DBCC",
+        "KILL",
+        "SHUTDOWN",
+        "RECONFIGURE",
+        "BULK",
+        "OPENROWSET",
+        "OPENDATASOURCE",
+        "OPENQUERY",
+        "WAITFOR",
+        "GO",
+        "COPY",
+        "VACUUM",
+        "LOCK",
+        "LOAD",
+        "ATTACH",
+        "DETACH",
+        "PRAGMA",
+        "HANDLER",
+        "IMPORT",
         "INTO",
     ];
     let mut writes: Vec<String> = keywords
@@ -264,7 +289,13 @@ fn 구형_run_query_관문은_세미콜론_없는_연결_문장을_읽기로_통
             for text in writes.iter().map(String::as_str).chain(reads) {
                 let kind = crate::ai_activity::classify_query_kind(text);
                 let blocked = readonly && kind != "select";
-                actual.push((readonly, mode, text, blocked, query_approval(Some(mode), None, kind)));
+                actual.push((
+                    readonly,
+                    mode,
+                    text,
+                    blocked,
+                    query_approval(Some(mode), None, kind),
+                ));
             }
         }
     }
@@ -359,15 +390,37 @@ async fn database_scope_is_enforced_before_driver_access() {
             pool.close().await;
         }
 
-        let connections = vec![json!({
-            "id": "saved-file",
-            "name": "saved-file",
-            "params": ConnectionParams {
-                driver: "sqlite".to_string(),
-                database: DatabaseSelection::Single(saved_path.to_str().unwrap().to_string()),
-                ..Default::default()
-            }
-        })];
+        let mut connections = vec![];
+        for (id, driver, database) in [
+            (
+                "saved-file",
+                "sqlite",
+                DatabaseSelection::Single(saved_path.to_str().unwrap().to_string()),
+            ),
+            (
+                "saved-single",
+                "mysql",
+                DatabaseSelection::Single("sandbox".to_string()),
+            ),
+            (
+                "saved-multiple",
+                "mysql",
+                DatabaseSelection::Multiple(vec!["sandbox".to_string(), "analytics".to_string()]),
+            ),
+            ("saved-empty", "mysql", DatabaseSelection::default()),
+        ] {
+            connections.push(json!({
+                "id": id,
+                "name": id,
+                "params": ConnectionParams {
+                    driver: driver.to_string(),
+                    host: Some("127.0.0.1".to_string()),
+                    port: Some(9),
+                    database,
+                    ..Default::default()
+                }
+            }));
+        }
         std::fs::write(
             config_dir.join("connections.json"),
             serde_json::to_vec(&connections).unwrap(),
@@ -405,7 +458,6 @@ async fn database_scope_is_enforced_before_driver_access() {
     }
 
     driver_registry::register_driver(sqlite::SqliteDriver::new()).await;
-    driver_registry::register_driver(postgres::PostgresDriver::new()).await;
     driver_registry::register_driver(mysql::MysqlDriver::new()).await;
     let private_path = paths::get_app_config_dir()
         .parent()
@@ -561,4 +613,270 @@ async fn expand_ssh_params_for_mcp_honors_ssh_user_override() {
     };
     let expanded_default = expand_ssh_params_for_mcp(&without_override).await.unwrap();
     assert_eq!(expanded_default.ssh_user.as_deref(), Some("profile-user"));
+}
+
+#[tokio::test]
+async fn expand_ssh_params_for_mcp_resolves_jump_chain() {
+    const CHILD_ENV: &str = "TABULARIS_MCP_SSH_JUMP_TEST_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config_dir = fixture.path().join("config");
+        std::fs::create_dir(&config_dir).unwrap();
+        let ssh_connections = json!([
+            {
+                "id": "outer-hop",
+                "name": "Outer Bastion",
+                "host": "outer.example.com",
+                "port": 2201,
+                "user": "outer-user",
+                "auth_type": "password",
+                "password": "outer-secret",
+                "allow_passphrase_prompt": true,
+                "save_in_keychain": false
+            },
+            {
+                "id": "inner-hop",
+                "name": "Inner Bastion",
+                "host": "inner.example.com",
+                "port": 2202,
+                "user": "inner-user",
+                "auth_type": "ssh_key",
+                "key_file": "/tmp/inner_key",
+                "jump_host_id": "outer-hop",
+                "save_in_keychain": false
+            },
+            {
+                "id": "db-gate",
+                "name": "DB Gate",
+                "host": "gate.example.com",
+                "port": 2222,
+                "user": "gate-user",
+                "auth_type": "ssh_key",
+                "key_file": "/tmp/gate_key",
+                "jump_host_id": "inner-hop",
+                "allow_passphrase_prompt": true,
+                "save_in_keychain": false
+            }
+        ]);
+        std::fs::write(
+            config_dir.join("ssh_connections.json"),
+            serde_json::to_vec(&ssh_connections).unwrap(),
+        )
+        .unwrap();
+
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::tests::expand_ssh_params_for_mcp_resolves_jump_chain",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(crate::storage_location::ENV_VAR, &config_dir)
+                .current_dir(&config_dir)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("isolated MCP SSH jump-chain test must finish promptly")
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated MCP SSH jump-chain failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+
+    let params = ConnectionParams {
+        driver: "postgres".to_string(),
+        ssh_enabled: Some(true),
+        ssh_connection_id: Some("db-gate".to_string()),
+        ..Default::default()
+    };
+    let expanded = expand_ssh_params_for_mcp(&params).await.unwrap();
+    assert_eq!(expanded.ssh_host.as_deref(), Some("gate.example.com"));
+    assert_eq!(expanded.ssh_allow_passphrase_prompt, Some(false));
+    assert_eq!(expanded.ssh_jump_chain.len(), 2);
+    assert_eq!(expanded.ssh_jump_chain[0].id, "outer-hop");
+    assert_eq!(expanded.ssh_jump_chain[0].host, "outer.example.com");
+    assert_eq!(expanded.ssh_jump_chain[0].port, 2201);
+    assert_eq!(
+        expanded.ssh_jump_chain[0].password.as_deref(),
+        Some("outer-secret")
+    );
+    assert_eq!(
+        expanded.ssh_jump_chain[0].allow_passphrase_prompt,
+        Some(false)
+    );
+    assert_eq!(expanded.ssh_jump_chain[1].id, "inner-hop");
+    assert_eq!(expanded.ssh_jump_chain[1].host, "inner.example.com");
+    assert_eq!(expanded.ssh_jump_chain[1].port, 2202);
+    assert_eq!(
+        expanded.ssh_jump_chain[1].key_file.as_deref(),
+        Some("/tmp/inner_key")
+    );
+    assert_eq!(
+        expanded.ssh_jump_chain[1].allow_passphrase_prompt,
+        Some(false)
+    );
+}
+
+#[tokio::test]
+async fn dispatch_tool_refuses_disabled_connection_by_id_and_by_name() {
+    const CHILD_ENV: &str = "TABULARIS_MCP_CONNECTION_ACCESS_DISPATCH_TEST_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let fixture = tempfile::tempdir().unwrap();
+        let config_dir = fixture.path().join("config");
+        std::fs::create_dir(&config_dir).unwrap();
+        let connections = json!([
+            {
+                "id": "disabled-conn",
+                "name": "Disabled Prod",
+                "params": ConnectionParams {
+                    driver: "sqlite".to_string(),
+                    database: DatabaseSelection::Single("disabled.db".into()),
+                    ..Default::default()
+                }
+            },
+            {
+                "id": "enabled-conn",
+                "name": "Enabled Dev",
+                "params": ConnectionParams {
+                    driver: "sqlite".to_string(),
+                    database: DatabaseSelection::Single("enabled.db".into()),
+                    ..Default::default()
+                }
+            }
+        ]);
+        std::fs::write(
+            config_dir.join("connections.json"),
+            serde_json::to_vec(&connections).unwrap(),
+        )
+        .unwrap();
+
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "mcp::tests::dispatch_tool_refuses_disabled_connection_by_id_and_by_name",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .env(crate::storage_location::ENV_VAR, &config_dir)
+                .current_dir(&config_dir)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .expect("isolated MCP connection-access dispatch test must finish promptly")
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated MCP connection-access dispatch test failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "the child process must execute the dispatch test",
+        );
+        return;
+    }
+
+    let opt_out_config = AppConfig {
+        mcp_disabled_default: Some(false),
+        mcp_disabled_connections: Some(vec!["disabled-conn".to_string()]),
+        ..AppConfig::default()
+    };
+
+    for (tool, target, extra) in [
+        ("run_query", "disabled-conn", json!({ "query": "SELECT 1" })),
+        ("run_query", "Disabled Prod", json!({ "query": "SELECT 1" })),
+        ("run_query", "disabled prod", json!({ "query": "SELECT 1" })),
+        (
+            "describe_table",
+            "disabled-conn",
+            json!({ "table_name": "users" }),
+        ),
+        (
+            "describe_table",
+            "Disabled Prod",
+            json!({ "table_name": "users" }),
+        ),
+        (
+            "run_query",
+            "__nonexistent_conn__",
+            json!({ "query": "SELECT 1" }),
+        ),
+    ] {
+        let mut args = extra.as_object().unwrap().clone();
+        args.insert("connection_id".to_string(), json!(target));
+        let mut audit = CallAudit::for_tool(tool);
+        let err = dispatch_tool(
+            tool,
+            Some(&args),
+            &opt_out_config,
+            "test-session",
+            &mut audit,
+        )
+        .await
+        .expect_err("disabled or nonexistent connection must be refused");
+        assert_eq!(err.code, -32000);
+        assert_eq!(err.message, format!("Connection not found: {}", target));
+    }
+
+    let opt_in_config = AppConfig {
+        mcp_disabled_default: Some(true),
+        mcp_allowed_connections: Some(vec!["enabled-conn".to_string()]),
+        ..AppConfig::default()
+    };
+
+    let mut list_audit = CallAudit::for_tool("list_connections");
+    let listed = dispatch_tool(
+        "list_connections",
+        None,
+        &opt_in_config,
+        "test-session",
+        &mut list_audit,
+    )
+    .await
+    .expect("list_connections should succeed");
+    let listed_text = listed["content"][0]["text"].as_str().unwrap();
+    let listed_items: Vec<Value> = serde_json::from_str(listed_text).unwrap();
+    assert_eq!(listed_items.len(), 1);
+    assert_eq!(listed_items[0]["id"], "enabled-conn");
+
+    for (tool, target, extra) in [
+        ("run_query", "disabled-conn", json!({ "query": "SELECT 1" })),
+        ("run_query", "Disabled Prod", json!({ "query": "SELECT 1" })),
+        (
+            "describe_table",
+            "disabled-conn",
+            json!({ "table_name": "users" }),
+        ),
+        (
+            "describe_table",
+            "Disabled Prod",
+            json!({ "table_name": "users" }),
+        ),
+    ] {
+        let mut args = extra.as_object().unwrap().clone();
+        args.insert("connection_id".to_string(), json!(target));
+        let mut audit = CallAudit::for_tool(tool);
+        let err = dispatch_tool(
+            tool,
+            Some(&args),
+            &opt_in_config,
+            "test-session",
+            &mut audit,
+        )
+        .await
+        .expect_err("non-opted-in connection must be refused in opt-in mode");
+        assert_eq!(err.code, -32000);
+        assert_eq!(err.message, format!("Connection not found: {}", target));
+    }
 }

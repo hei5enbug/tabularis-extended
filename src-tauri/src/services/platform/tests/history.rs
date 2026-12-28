@@ -8,6 +8,8 @@ use std::collections::HashMap;
 
 fn event(id: &str, connection: &str, status: &str, query: &str) -> AiActivityEvent {
     AiActivityEvent {
+        preview_sql: None,
+        preview_stale: None,
         id: id.into(),
         session_id: "session".into(),
         timestamp: "2026-01-01T00:00:00Z".into(),

@@ -3,10 +3,10 @@ mod caller;
 pub mod catalog;
 pub mod cli;
 mod credentials;
-mod metadata;
-mod renderer;
 #[cfg(test)]
 mod mcp_tests;
+mod metadata;
+mod renderer;
 #[cfg(test)]
 mod server_tools_tests;
 #[cfg(test)]
@@ -14,8 +14,8 @@ pub(crate) mod tests;
 
 pub use artifacts::NativeArtifacts;
 pub use caller::{window_authority, WindowAuthority};
-pub use metadata::NativeCatalogMetadata;
 pub use credentials::{register_credential, CredentialSource};
+pub use metadata::NativeCatalogMetadata;
 pub use renderer::RendererSubscriptions;
 
 use crate::{
@@ -298,6 +298,8 @@ impl NativeCore {
                 decision: decision.into(),
                 reason,
                 edited_query: None,
+                preview_sql: None,
+                preview_stale: None,
             },
             caller,
         )

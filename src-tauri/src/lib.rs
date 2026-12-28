@@ -9,7 +9,6 @@
 mod stderr;
 
 pub mod ai;
-pub mod ai_assistants;
 pub mod ai_activity;
 #[cfg(test)]
 pub mod ai_activity_lexer_tests;
@@ -19,6 +18,7 @@ pub mod ai_approval;
 #[cfg(test)]
 pub mod ai_approval_tests;
 pub mod ai_approval_watcher;
+pub mod ai_assistants;
 #[path = "services/explain_summary.rs"]
 pub mod service_explain_summary;
 #[path = "services/native/mod.rs"]
@@ -55,9 +55,9 @@ pub mod connection_import;
 pub mod database_backup;
 
 pub mod connection_migrations;
-pub mod connection_store;
 #[cfg(test)]
 pub mod connection_migrations_tests;
+pub mod connection_store;
 pub mod connection_tags;
 pub mod credential_profiles;
 
@@ -89,11 +89,16 @@ pub mod keychain_utils;
 pub mod keychain_utils_tests;
 pub mod log_commands;
 pub mod logger;
+pub mod managed;
 pub mod mcp;
 pub mod models;
 #[cfg(test)]
 pub mod models_tests;
 
+pub mod docker_relay;
+pub mod path_vars;
+#[cfg(test)]
+pub mod path_vars_tests;
 pub mod paths; // Added
 #[cfg(test)]
 pub mod paths_tests;
@@ -111,6 +116,7 @@ pub mod proxy;
 pub mod query_history;
 #[cfg(test)]
 pub mod query_history_tests;
+pub mod rds_iam_auth;
 pub mod routine_debug;
 pub mod runtime;
 pub mod sandbox;
@@ -133,13 +139,15 @@ pub mod sql_file_tests;
 pub mod sqlite_database;
 #[cfg(test)]
 pub mod sqlite_database_tests;
+pub mod ssh_docker;
+pub mod ssh_k8s;
 pub mod ssh_socks5;
 pub mod ssh_tunnel;
 pub mod ssm_tunnel;
 pub mod storage_location;
-pub mod table_transfer;
 #[cfg(test)]
 pub mod storage_location_tests;
+pub mod table_transfer;
 
 pub mod table_sql;
 pub mod team_share;
@@ -147,6 +155,7 @@ pub mod team_share;
 pub mod theme_models;
 pub mod theme_packages;
 pub mod transport;
+pub mod tunnel_processes;
 pub mod ui_state;
 
 #[cfg(test)]
@@ -162,11 +171,12 @@ pub mod async_rt {
 }
 pub mod drivers {
     pub mod common;
+    pub mod db_error;
     pub mod driver_trait;
     #[cfg(test)]
     pub mod driver_trait_tests;
     pub mod mysql;
-    pub mod postgres;
+    pub mod pinned_sessions;
     pub mod registry;
     pub mod sql_dialect;
     #[cfg(test)]
@@ -185,7 +195,10 @@ pub(crate) fn is_debug_mode() -> bool {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    if service_platform::read_isolation_paths().is_err() { eprintln!("Invalid isolation configuration"); std::process::exit(2); }
+    if service_platform::read_isolation_paths().is_err() {
+        eprintln!("Invalid isolation configuration");
+        std::process::exit(2);
+    }
     // When ssh re-executes this binary as its SSH_ASKPASS helper (see the
     // `askpass` module), serve the prompt and exit without booting the app.
     askpass::maybe_run_askpass_client();
@@ -293,6 +306,7 @@ pub fn run() {
                     allowed_origins: web_args.allowed_origins.clone(),
                     allow_high_risk: web_args.allow_high_risk,
                     connection_policy: web_args.connection_policy(),
+                    access_scope: web_args.access_scope(),
                     server_file_browser_roots: web_args.server_file_browser_roots.clone(),
                     application: application_api,
                     events: web_events,

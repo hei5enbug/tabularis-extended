@@ -648,7 +648,8 @@ async fn 확장_드라이버의_describe는_테이블과_뷰가_아닌_종류만
 }
 
 #[tokio::test]
-async fn 확장_드라이버가_갖지_않은_종류의_describe는_지원하는_종류를_밝히고_플러그인을_부르지_않는다() {
+async fn 확장_드라이버가_갖지_않은_종류의_describe는_지원하는_종류를_밝히고_플러그인을_부르지_않는다(
+) {
     // given
     let _serial = PLUS_DRIVER_IDS.lock().await;
     let postgres = postgresql_plus().await;
@@ -758,9 +759,24 @@ async fn catalog_object_kinds는_연결의_종류와_설명할_수_있는_종류
     })
     .await;
     // when
-    let on_postgres = call(&postgres, "catalog_object_kinds", json!({"connection_id":postgres.id})).await;
-    let on_mssql = call(&mssql, "catalog_object_kinds", json!({"connection_id":mssql.id})).await;
-    let on_plain = call(&plain, "catalog_object_kinds", json!({"connection_id":plain.id})).await;
+    let on_postgres = call(
+        &postgres,
+        "catalog_object_kinds",
+        json!({"connection_id":postgres.id}),
+    )
+    .await;
+    let on_mssql = call(
+        &mssql,
+        "catalog_object_kinds",
+        json!({"connection_id":mssql.id}),
+    )
+    .await;
+    let on_plain = call(
+        &plain,
+        "catalog_object_kinds",
+        json!({"connection_id":plain.id}),
+    )
+    .await;
     let unknown = plain
         .core
         .transport
@@ -782,10 +798,16 @@ async fn catalog_object_kinds는_연결의_종류와_설명할_수_있는_종류
     };
     assert_eq!(summary(&on_postgres)["status"], "succeeded");
     assert_eq!(kinds(&on_postgres, "kinds").len(), 13);
-    assert_eq!(kinds(&on_postgres, "kinds"), kinds(&on_postgres, "describable_kinds"));
+    assert_eq!(
+        kinds(&on_postgres, "kinds"),
+        kinds(&on_postgres, "describable_kinds")
+    );
     assert!(kinds(&on_postgres, "kinds").contains(&"foreign_table".to_owned()));
     assert_eq!(kinds(&on_mssql, "kinds").len(), 9);
-    assert_eq!(kinds(&on_mssql, "kinds"), kinds(&on_mssql, "describable_kinds"));
+    assert_eq!(
+        kinds(&on_mssql, "kinds"),
+        kinds(&on_mssql, "describable_kinds")
+    );
     assert!(kinds(&on_mssql, "kinds").contains(&"security_policy".to_owned()));
     assert_eq!(kinds(&on_plain, "kinds"), ["table", "view", "routine"]);
     assert_eq!(kinds(&on_plain, "describable_kinds"), ["table", "view"]);
@@ -912,7 +934,10 @@ async fn 크기_때문에_줄인_페이지의_토큰과_next_offset은_생략된
     .await;
     let result_id = summary(&first)["result_id"].as_str().unwrap().to_owned();
     let emitted = emitted_numbers(&first);
-    let token = summary(&first)["page"]["next_token"].as_str().unwrap().to_owned();
+    let token = summary(&first)["page"]["next_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let next_offset = summary(&first)["data"]["next_offset"].as_u64().unwrap();
 
     // when
@@ -931,7 +956,10 @@ async fn 크기_때문에_줄인_페이지의_토큰과_next_offset은_생략된
     let mut all = emitted.clone();
     let mut page = first.clone();
     while summary(&page)["data"]["has_more"] == true {
-        let token = summary(&page)["page"]["next_token"].as_str().unwrap().to_owned();
+        let token = summary(&page)["page"]["next_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         page = call(
             &h,
             "query_next",
@@ -942,7 +970,11 @@ async fn 크기_때문에_줄인_페이지의_토큰과_next_offset은_생략된
     }
 
     // then
-    assert!(!emitted.is_empty() && emitted.len() < 100, "{}", emitted.len());
+    assert!(
+        !emitted.is_empty() && emitted.len() < 100,
+        "{}",
+        emitted.len()
+    );
     assert_eq!(next_offset, emitted.len() as u64);
     assert_eq!(emitted_numbers(&by_token)[0], emitted.len() as u64);
     assert_eq!(emitted_numbers(&by_offset)[0], emitted.len() as u64);
@@ -1012,7 +1044,9 @@ async fn 개체가_이천개인_목록은_offset으로_빠짐없이_이어_받�
     // then
     assert_eq!(
         names,
-        (0..2_000).map(|n| format!("object_{n:04}")).collect::<Vec<_>>()
+        (0..2_000)
+            .map(|n| format!("object_{n:04}"))
+            .collect::<Vec<_>>()
     );
     assert!(sizes.len() > 1);
     assert!(sizes.iter().all(|size| *size <= 64 * 1024), "{sizes:?}");
@@ -1234,6 +1268,8 @@ async fn job_list는_이전_감사_기록과_재시작_뒤의_끝나지_않은_�
     crate::ai_activity::append_event_in(
         &h.directory.0,
         &crate::ai_activity::AiActivityEvent {
+            preview_sql: None,
+            preview_stale: None,
             id: "old".into(),
             session_id: "session".into(),
             timestamp: "2026-01-01T00:00:00Z".into(),
