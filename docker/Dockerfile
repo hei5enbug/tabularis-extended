@@ -45,6 +45,10 @@ COPY plugins/ai-assistants/manifest.schema.json ./plugins/ai-assistants/manifest
 COPY plugins/ai-assistants/packages ./plugins/ai-assistants/packages
 COPY packages/web-ui/src/schemas ./packages/web-ui/src/schemas
 COPY packages/web-ui/src/themes ./packages/web-ui/src/themes
+COPY packages/service-contracts/schema ./packages/service-contracts/schema
+COPY packages/service-contracts/fixtures ./packages/service-contracts/fixtures
+COPY extensions/spatial/Cargo.toml ./extensions/spatial/Cargo.toml
+COPY extensions/spatial/crates/tabularis-spatial-core ./extensions/spatial/crates/tabularis-spatial-core
 COPY src-tauri ./src-tauri
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-target,target=/src/src-tauri/target \

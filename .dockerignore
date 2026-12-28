@@ -12,6 +12,8 @@
 !plugins/ai-assistants/manifest.schema.json
 !plugins/ai-assistants/packages/
 !scripts/generate-theme-schema-validators.ts
+!extensions/spatial/Cargo.toml
+!extensions/spatial/crates/tabularis-spatial-core/
 !src-tauri/
 !docker/
 
