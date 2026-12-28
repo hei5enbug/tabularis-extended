@@ -169,7 +169,7 @@ name, identifiers, and version.
 
 Local checks on 2026-12-29, macOS arm64:
 
-- Host: 4,370 Rust library tests and 14,218 frontend tests passed.
+- Host: 4,372 Rust library tests and 14,218 frontend tests passed.
 - Local containers: the PostgreSQL 16 integration tests with the official plugin `1.0.0-rc.16` and the MySQL 8.4
   integration tests passed.
 - End to end: the 13 desktop specs passed with the official PostgreSQL plugin, and the web suite passed in Chromium,
