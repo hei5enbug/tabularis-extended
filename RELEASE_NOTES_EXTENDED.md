@@ -165,6 +165,23 @@ name, identifiers, and version.
 
 ## Verification status
 
+### 0.38.0+extended.1
+
+Local checks on 2026-12-29, macOS arm64:
+
+- Host: 4,370 Rust library tests and 14,218 frontend tests passed.
+- Local containers: the PostgreSQL 16 integration tests with the official plugin `1.0.0-rc.16` and the MySQL 8.4
+  integration tests passed.
+- End to end: the 13 desktop specs passed with the official PostgreSQL plugin, and the web suite passed in Chromium,
+  Firefox, and WebKit with SQLite, PostgreSQL 16, and MySQL 8.4.
+- PostgreSQL Plus `1.0.0-rc.18+plus.1`: 905 unit tests, 63 live tests on PostgreSQL 16, and 80 PostGIS tests on
+  PostGIS 3.4 and 3.5 passed. The smoke test passed on PostgreSQL 9.5, 9.6, 10, 11, and 12.
+- The app ran in a separate profile. It moved a `postgres` connection to PostgreSQL Plus without a download, saved a
+  grid edit after approval, and applied or refused an MCP write as the approval window answered.
+
+Not checked: GitHub CI, SQL Server Plus against this host, the team share with a real shared vault, and the TLS test on
+an emulated older CPU, which runs only on Linux.
+
 ### 0.35.0+extended.1
 
 Local checks on 2026-12-28, macOS arm64:
