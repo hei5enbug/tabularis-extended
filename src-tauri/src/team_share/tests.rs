@@ -1260,7 +1260,8 @@ mod membership_side {
     use crate::team_share::membership::{disable_with, set_connections_shared_with};
     use crate::team_share::vault::{self, VaultPayload};
     use crate::team_share::{
-        open_session, sync_session, Session, SyncFailure, SyncReport, TeamShareState, SOURCE_ID,
+        apply_locally, exchange_with_share, open_session, sync_session, take_snapshot, LocalPaths,
+        Session, SyncFailure, SyncReport, TeamShareState, SOURCE_ID,
     };
 
     #[derive(Default)]
@@ -1534,6 +1535,32 @@ mod membership_side {
         assert_eq!(c1.name, "renamed meanwhile");
         assert_eq!(c1.managed_by, None);
         assert!(fixture.connection("c2").is_some());
+    }
+
+    #[test]
+    fn 동기화_중에_다른_프로세스가_저장한_연결은_지우지_않고_다시_병합하게_한다() {
+        // given
+        let fixture = Fixture::new(VaultPayload::default());
+        let paths = LocalPaths::new(&fixture.runtime);
+        let session = fixture.state.session();
+        let session = session.as_ref().unwrap();
+        let snapshot = take_snapshot(&paths, &fixture.state, &session.base).unwrap();
+        let exchange = exchange_with_share(session, &snapshot.local).unwrap();
+        // Another process does not raise this process's write count.
+        let mut file = fixture.local();
+        file.connections.push(saved("from-cli"));
+        std::fs::write(
+            fixture.runtime.paths.connections_file(),
+            serde_json::to_vec(&file).unwrap(),
+        )
+        .unwrap();
+
+        // when
+        let applied = apply_locally(&fixture.state, &paths, &snapshot, &exchange).unwrap();
+
+        // then
+        assert!(!applied);
+        assert!(fixture.connection("from-cli").is_some());
     }
 
     #[test]

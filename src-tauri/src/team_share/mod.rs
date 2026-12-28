@@ -469,6 +469,12 @@ fn apply_locally(
         {
             return Ok(false);
         }
+        // The counts above miss a save by another process, such as the MCP
+        // server or the CLI, so the content has to match as well.
+        let current = persistence::read_connections_file(&paths.connections)?;
+        if current.source_revision != snapshot.files.connections.source_revision {
+            return Ok(false);
+        }
 
         let mut files = snapshot.files.clone();
         let secrets = local::apply_payload(&mut files, &exchange.merged);
