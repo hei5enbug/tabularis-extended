@@ -43,7 +43,7 @@ feature is not copied.
 
 Plugin UIs run in the upstream sandbox frame. Spatial and Cosmos DB for NoSQL run in the main window instead,
 because they need host hooks, assets, and workers that the sandbox does not offer. The sandbox offers guest API
-`0.4.2`. It loads UIs that declare API `0.4.x`, `0.1.0`, `0.1.1`, or none, and refuses a UI that declares `0.2.x`.
+`0.4.2`. It loads UIs that declare API `0.4.0` to `0.4.2`, `0.1.0`, `0.1.1`, or none, and refuses any other version.
 
 Spatial finds the schema that holds the PostGIS extension, so PostGIS installed outside `public` also works.
 
@@ -102,6 +102,8 @@ features and saved maps, Entra sign-in, and server activity.
   apply to both `run_query` and the service tools.
 - A saved connection marked read-only refuses every write, including one from the app. A connection's own MCP
   approval mode replaces `mcp_approval_mode` for that connection. Both also hold for the service tools.
+- The plan in a `run_query` approval request is read before anyone approves. It is skipped unless the text is a
+  single SELECT or data change, so an extra statement or `EXPLAIN ANALYZE` never runs without approval.
 - A statement counts as a read only when the classifier proves it is one read. `SELECT … INTO`, `EXEC`, `CALL`,
   and a write keyword after a read without a semicolon count as writes. A keyword right after AS is read as an
   alias. When read-only mode refuses a query that could not be proven a read, the message suggests quoting
