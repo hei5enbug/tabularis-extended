@@ -2,6 +2,7 @@ import {useMemo} from 'react';
 import {invoke} from '@tauri-apps/api/core';
 import {listen} from '@tauri-apps/api/event';
 import type {JobStatus, ServiceRequest, ServiceResponse} from '@tabularis/service-contracts';
+import {detectPlatformEnvironment} from '@/platform/environment';
 import type {
     PluginMapApplyRequest,
     PluginMapApplyAck,
@@ -24,6 +25,14 @@ const MAX_DEADLINE_MS = 120_000;
 const MAX_JOB_DEADLINE_MS = 3_600_000;
 const FOREGROUND_GRACE_MS = 2000;
 const APPROVAL_CALL_FLOOR_MS = 2000;
+
+const BROWSER_CAPABILITIES: ServiceCapabilities = {
+    service_protocol: 1,
+    operations: [],
+    spatial_v1: false,
+    documents_v1: false,
+    cancel_v1: false,
+};
 
 const terminal = (status: JobStatus) => status !== 'queued' && status !== 'running';
 const pause = () => new Promise<void>((resolve) => setTimeout(resolve, 50));
@@ -231,7 +240,8 @@ export function usePluginService() {
                     options?.signal?.removeEventListener('abort', cancel);
                 }
             },
-            capabilities(connectionId: string): Promise<ServiceCapabilities> {
+            async capabilities(connectionId: string): Promise<ServiceCapabilities> {
+                if (detectPlatformEnvironment() === 'browser') return {...BROWSER_CAPABILITIES};
                 return invoke('service_capabilities', {connectionId});
             },
             async importCredential(

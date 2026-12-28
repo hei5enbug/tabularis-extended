@@ -1,6 +1,6 @@
 import {beforeEach, describe, expect, it, vi} from 'vitest';
 import {renderHook} from '@testing-library/react';
-import {invoke} from '@tauri-apps/api/core';
+import {invoke, isTauri} from '@tauri-apps/api/core';
 import type {ServiceRequest, ServiceResponse} from '@tabularis/service-contracts';
 import {usePluginService} from '../../src/hooks/usePluginService';
 
@@ -131,6 +131,22 @@ describe('plugin service', () => {
         expect(invoke).toHaveBeenCalledExactlyOnceWith('service_capabilities', {
             connectionId: 'conn-a',
         });
+    });
+    it('브라우저에서는Tauri를호출하지않고서비스미지원을반환한다', async () => {
+        // Given
+        vi.mocked(isTauri).mockReturnValueOnce(false);
+        const {result} = renderHook(usePluginService);
+        // When
+        const actual = await result.current.capabilities('conn-a');
+        // Then
+        expect(actual).toEqual({
+            service_protocol: 1,
+            operations: [],
+            spatial_v1: false,
+            documents_v1: false,
+            cancel_v1: false,
+        });
+        expect(invoke).not.toHaveBeenCalled();
     });
 
     it('job조회접근거부는원래요청의미확정결과로반환한다', async () => {
