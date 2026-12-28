@@ -1,7 +1,7 @@
 {
   "name": "tabularis-extended",
   "private": true,
-  "version": "0.35.0+extended.1",
+  "version": "0.38.0+extended.1",
   "type": "module",
   "links": {
     "website": "https://tabularis.dev",
