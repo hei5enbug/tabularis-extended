@@ -23,7 +23,10 @@ use crate::runtime::RuntimeContext;
 /// Built-in driver id → replacement plugin id pairs that the app keeps
 /// installed automatically when a connection on the built-in exists. Adding
 /// a pair is the whole change required for the next deprecation.
-pub const MIGRATABLE_DRIVERS: &[(&str, &str)] = &[("postgres", "postgresql")];
+pub const MIGRATABLE_DRIVERS: &[(&str, &str)] = &[(POSTGRES_BUILTIN, "postgresql")];
+
+/// Id of the removed built-in PostgreSQL driver.
+const POSTGRES_BUILTIN: &str = "postgres";
 
 /// Oldest release of a replacement plugin that can stand in for the built-in
 /// driver it replaces. The built-in PostgreSQL driver connected through a Unix
@@ -224,12 +227,27 @@ pub async fn ensure_replacement_plugins(runtime: &RuntimeContext) {
                 return;
             }
         };
-    let driver_refs: Vec<&str> = drivers.iter().map(String::as_str).collect();
+    let served_by_fork = fork_package_replaces_postgres(runtime);
+    let driver_refs: Vec<&str> = drivers
+        .iter()
+        .map(String::as_str)
+        .filter(|driver| !(served_by_fork && *driver == POSTGRES_BUILTIN))
+        .collect();
     for (builtin_id, plugin_id) in MIGRATABLE_DRIVERS {
         if needs_plugin_for(builtin_id, plugin_id, &driver_refs) {
             ensure_plugin_installed(runtime, plugin_id).await;
         }
     }
+}
+
+/// Whether connections on the removed `postgres` id will move to an installed
+/// and enabled PostgreSQL Plus, so they do not need the official plugin.
+fn fork_package_replaces_postgres(runtime: &RuntimeContext) -> bool {
+    let plus = crate::driver_remap::POSTGRESQL_PLUS;
+    let enabled = crate::application::persistence::load_config(runtime)
+        .active_external_drivers
+        .map_or(true, |active| active.iter().any(|id| id == plus));
+    enabled && crate::driver_remap::verified_driver_package(&runtime.paths.plugins_dir(), plus)
 }
 
 /// Replacement plugin ids that can serve a connection right now: installed at
