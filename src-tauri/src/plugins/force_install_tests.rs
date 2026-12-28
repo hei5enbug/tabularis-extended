@@ -440,9 +440,13 @@ fn saved_driver(runtime: &crate::runtime::RuntimeContext) -> String {
 }
 
 async fn register_fake_postgresql_driver() {
+    register_fake_driver("postgresql").await;
+}
+
+async fn register_fake_driver(id: &str) {
     let manifest = crate::drivers::driver_trait::PluginManifest {
-        id: "postgresql".into(),
-        name: "postgresql".into(),
+        id: id.into(),
+        name: id.into(),
         version: "1.0.0-rc.16".into(),
         description: String::new(),
         default_port: None,
@@ -535,8 +539,10 @@ async fn enabling_the_installed_plugin_lets_the_waiting_connections_move() {
     assert_eq!(saved_driver(&runtime), "postgresql");
 }
 
-/// Whether starting with one connection on `driver` contacts the registry.
-async fn asks_the_registry(driver: &str, active: Option<Vec<String>>) -> bool {
+/// Whether starting with one connection on `driver` contacts the registry,
+/// with a verified PostgreSQL Plus package that either runs or failed to load.
+async fn asks_the_registry(driver: &str, plus_runs: bool) -> bool {
+    let _guard = crate::drivers::registry::REGISTRY_TEST_LOCK.lock().await;
     let registry = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     registry.set_nonblocking(true).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -545,7 +551,6 @@ async fn asks_the_registry(driver: &str, active: Option<Vec<String>>) -> bool {
         &runtime,
         AppConfig {
             tabularium_registry_url: Some(format!("http://{}", registry.local_addr().unwrap())),
-            active_external_drivers: active,
             ..AppConfig::default()
         },
     )
@@ -565,6 +570,10 @@ async fn asks_the_registry(driver: &str, active: Option<Vec<String>>) -> bool {
     install_fake_plugin(&plugins, plus, "1.0.0-rc.18+plus.1");
     std::fs::write(plugins.join("drivers").join(plus).join("x"), b"").unwrap();
     assert!(crate::driver_remap::verified_driver_package(&plugins, plus));
+    crate::drivers::registry::unregister_driver(plus).await;
+    if plus_runs {
+        register_fake_driver(plus).await;
+    }
 
     // The registry accepts and never answers, so a request shows as a
     // connection long before the download would time out.
@@ -573,33 +582,42 @@ async fn asks_the_registry(driver: &str, active: Option<Vec<String>>) -> bool {
         super::force_install::ensure_replacement_plugins(&runtime),
     )
     .await;
+    crate::drivers::registry::unregister_driver(plus).await;
     registry.accept().is_ok()
 }
 
 #[tokio::test]
-async fn postgresql_plus가_켜져_있으면_postgres_연결_때문에_공식_플러그인을_받지_않는다() {
+async fn postgresql_plus가_실행_중이면_postgres_연결_때문에_공식_플러그인을_받지_않는다() {
     // given
-    let plus = vec!["postgresql-plus".to_string()];
+    let plus_runs = true;
 
     // when
-    let implicit = asks_the_registry("postgres", None).await;
-    let explicit = asks_the_registry("postgres", Some(plus)).await;
+    let asked = asks_the_registry("postgres", plus_runs).await;
 
     // then
-    assert!(!implicit);
-    assert!(!explicit);
+    assert!(!asked);
 }
 
 #[tokio::test]
-async fn postgresql_plus가_대신할_수_없는_연결은_공식_플러그인을_받는다() {
+async fn postgresql_plus가_설치만_되고_실행되지_않으면_공식_플러그인을_받는다() {
     // given
-    let other = vec!["other".to_string()];
+    let plus_runs = false;
 
     // when
-    let plus_is_off = asks_the_registry("postgres", Some(other)).await;
-    let on_official_id = asks_the_registry("postgresql", None).await;
+    let asked = asks_the_registry("postgres", plus_runs).await;
 
     // then
-    assert!(plus_is_off);
-    assert!(on_official_id);
+    assert!(asked);
+}
+
+#[tokio::test]
+async fn postgresql_연결은_postgresql_plus가_실행_중이어도_공식_플러그인을_받는다() {
+    // given
+    let plus_runs = true;
+
+    // when
+    let asked = asks_the_registry("postgresql", plus_runs).await;
+
+    // then
+    assert!(asked);
 }

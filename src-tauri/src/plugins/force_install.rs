@@ -227,7 +227,12 @@ pub async fn ensure_replacement_plugins(runtime: &RuntimeContext) {
                 return;
             }
         };
-    let served_by_fork = fork_package_replaces_postgres(runtime);
+    // Connections on the removed built-in id move to a running PostgreSQL Plus,
+    // so they do not need the official plugin.
+    let served_by_fork = usable_replacement_plugins(&runtime.paths.plugins_dir())
+        .await
+        .iter()
+        .any(|id| id == crate::driver_remap::POSTGRESQL_PLUS);
     let driver_refs: Vec<&str> = drivers
         .iter()
         .map(String::as_str)
@@ -238,16 +243,6 @@ pub async fn ensure_replacement_plugins(runtime: &RuntimeContext) {
             ensure_plugin_installed(runtime, plugin_id).await;
         }
     }
-}
-
-/// Whether connections on the removed `postgres` id will move to an installed
-/// and enabled PostgreSQL Plus, so they do not need the official plugin.
-fn fork_package_replaces_postgres(runtime: &RuntimeContext) -> bool {
-    let plus = crate::driver_remap::POSTGRESQL_PLUS;
-    let enabled = crate::application::persistence::load_config(runtime)
-        .active_external_drivers
-        .map_or(true, |active| active.iter().any(|id| id == plus));
-    enabled && crate::driver_remap::verified_driver_package(&runtime.paths.plugins_dir(), plus)
 }
 
 /// Replacement plugin ids that can serve a connection right now: installed at
