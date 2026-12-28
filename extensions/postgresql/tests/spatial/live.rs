@@ -890,7 +890,7 @@ async fn 원본_sql의_limit을_재작성하지_않고_완성된_행_단위로_�
         assert_eq!(response["result"]["limits"]["truncated"], true);
         assert_eq!(
             response["result"]["limits"]["reasons"],
-            json!(["ROW_LIMIT"])
+            json!(["row_limit"])
         );
     }
 }
@@ -1690,7 +1690,11 @@ async fn 공간_배열은_legacy_쿼리에서도_null로_숨기지_않고_오류
         // when
         let response = f.send(request).await;
         // then
-        assert_eq!(response["error"]["data"]["code"], "UNSUPPORTED_TYPE");
+        let message = response["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("Spatial arrays are unsupported"),
+            "{response}"
+        );
     }
 }
 

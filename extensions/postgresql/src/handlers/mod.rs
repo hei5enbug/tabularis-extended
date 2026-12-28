@@ -2,9 +2,17 @@
 
 pub mod blob;
 pub mod connection;
+pub mod copy;
+#[cfg(test)]
+mod copy_tests;
 pub mod crud;
+pub mod database_import;
+pub mod database_operations;
 pub mod ddl;
 pub mod metadata;
 pub mod query;
+pub mod read_only;
 pub mod routines;
+pub mod sessions;
 pub mod spatial;
+pub mod users;

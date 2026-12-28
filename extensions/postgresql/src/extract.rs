@@ -1,17 +1,30 @@
 //! Value extraction from tokio-postgres rows to serde_json::Value.
 //!
-//! Replicates the exact type mapping of the built-in driver's
-//! `src-tauri/src/drivers/postgres/extract/` system. Every PG type must
-//! produce byte-identical JSON to the builtin — the parity tests enforce this.
+//! This plugin owns the PG type → JSON mapping outright: the built-in driver it
+//! once mirrored (`src-tauri/src/drivers/postgres/extract/`) has been removed
+//! from the host, so this file is the source of truth for the output contract
+//! the host and persisted fixtures expect.
+//!
+//! The four temporal types (DATE/TIME/TIMESTAMP/TIMESTAMPTZ) decode via custom
+//! `FromSql` impls (`PgDate`/`PgTime`/`PgTimestamp`/`PgTimestampTz` below) that
+//! read the raw Postgres wire bytes directly and format to fixed strings
+//! (`%Y-%m-%d`, `%H:%M:%S`, `%Y-%m-%d %H:%M:%S`; TIMESTAMPTZ in UTC with no
+//! zone suffix). The custom decode covers the full Postgres range (4713 BC –
+//! ~5.88M AD for DATE) and matches chrono's `%Y` padding — the sign lives
+//! outside the 4-digit field (`-0050`, `+10000`) — which neither jiff (i16
+//! year bound, sign-ins-width) nor a stock library `strftime` reproduces.
+//! Infinity sentinels (`i32::MAX`/`i64::MAX`/MIN) decode to `null`, matching
+//! the old chrono path. See the wire-format tests in `extract_tests`.
 
 use std::collections::HashMap;
 
-use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 use rust_decimal::Decimal;
 use serde_json::Value as JsonValue;
 use tokio_postgres::types::{FromSql, Kind, Type};
 use tokio_postgres::Row;
 use uuid::Uuid;
+
+use crate::utils::values::float4_to_json;
 
 /// JavaScript's Number.MAX_SAFE_INTEGER (2^53 - 1).
 pub(crate) const JS_MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
@@ -101,19 +114,14 @@ fn extract_spatial(
 }
 
 /// `Kind::Simple` bucket: scalar types with no element/subtype (everything
-/// except enum/array/range/composite/domain/multirange). Every arm here is
-/// unchanged from the pre-restructure flat match.
+/// except enum/array/range/composite/domain/multirange).
 fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
     match *col_type {
         ref t if *t == Type::BOOL => try_extract::<bool>(row, index, JsonValue::Bool),
         ref t if *t == Type::INT2 => try_extract::<i16>(row, index, JsonValue::from),
         ref t if *t == Type::INT4 => try_extract::<i32>(row, index, JsonValue::from),
         ref t if *t == Type::INT8 => try_extract::<i64>(row, index, i64_to_json),
-        ref t if *t == Type::FLOAT4 => try_extract::<f32>(row, index, |v| {
-            serde_json::Number::from_f64(v as f64)
-                .map(JsonValue::Number)
-                .unwrap_or(JsonValue::Null)
-        }),
+        ref t if *t == Type::FLOAT4 => try_extract::<f32>(row, index, float4_to_json),
         ref t if *t == Type::FLOAT8 => try_extract::<f64>(row, index, |v| {
             serde_json::Number::from_f64(v)
                 .map(JsonValue::Number)
@@ -133,21 +141,13 @@ fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
         ref t if *t == Type::UUID => {
             try_extract::<Uuid>(row, index, |v| JsonValue::String(v.to_string()))
         }
-        ref t if *t == Type::DATE => try_extract::<NaiveDate>(row, index, |v| {
-            JsonValue::String(v.format("%Y-%m-%d").to_string())
-        }),
-        ref t if *t == Type::TIME => try_extract::<NaiveTime>(row, index, |v| {
-            JsonValue::String(v.format("%H:%M:%S").to_string())
-        }),
+        ref t if *t == Type::DATE => try_extract::<PgDate>(row, index, JsonValue::from),
+        ref t if *t == Type::TIME => try_extract::<PgTime>(row, index, JsonValue::from),
         ref t if *t == Type::TIMETZ => try_extract::<TimeTz>(row, index, JsonValue::from),
         ref t if *t == Type::INTERVAL => try_extract::<Interval>(row, index, JsonValue::from),
-        ref t if *t == Type::TIMESTAMP => try_extract::<NaiveDateTime>(row, index, |v| {
-            JsonValue::String(v.format("%Y-%m-%d %H:%M:%S").to_string())
-        }),
+        ref t if *t == Type::TIMESTAMP => try_extract::<PgTimestamp>(row, index, JsonValue::from),
         ref t if *t == Type::TIMESTAMPTZ => {
-            try_extract::<chrono::DateTime<chrono::Utc>>(row, index, |v| {
-                JsonValue::String(v.format("%Y-%m-%d %H:%M:%S").to_string())
-            })
+            try_extract::<PgTimestampTz>(row, index, JsonValue::from)
         }
         ref t if *t == Type::JSON || *t == Type::JSONB => {
             try_extract::<serde_json::Value>(row, index, |v| v)
@@ -239,10 +239,50 @@ fn extract_simple_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
     }
 }
 
+/// Extraction for the table-copy read path (`read_rows`). `read_rows` casts
+/// every column it doesn't decode natively to `::text` server-side
+/// (`handlers::copy::classify_column`), so this only sees bool, integers,
+/// floats, bytea, text-like types and uuid. It differs from [`extract_value`]
+/// in two ways: FLOAT4/FLOAT8 NaN and ±Infinity come back as the strings
+/// PostgreSQL prints (`"NaN"`, `"Infinity"`, `"-Infinity"`) instead of `null`
+/// (JSON has no literal for them), and BYTEA is base64-encoded in full instead
+/// of as the 10 KB display preview.
+pub fn extract_value_lossless(row: &Row, index: usize) -> JsonValue {
+    match *row.columns()[index].type_() {
+        Type::FLOAT4 => try_extract::<f32>(row, index, |v| {
+            float_special(f64::from(v)).unwrap_or_else(|| float4_to_json(v))
+        }),
+        Type::FLOAT8 => try_extract::<f64>(row, index, |v| {
+            float_special(v).unwrap_or_else(|| {
+                serde_json::Number::from_f64(v)
+                    .map(JsonValue::Number)
+                    .unwrap_or(JsonValue::Null)
+            })
+        }),
+        Type::BYTEA => try_extract::<Vec<u8>>(row, index, |v| {
+            JsonValue::String(crate::utils::blob::encode_blob_full(&v))
+        }),
+        _ => extract_value(row, index),
+    }
+}
+
+/// PostgreSQL's text for a non-finite float, which JSON numbers can't carry.
+fn float_special(v: f64) -> Option<JsonValue> {
+    let s = if v.is_nan() {
+        "NaN"
+    } else if v == f64::INFINITY {
+        "Infinity"
+    } else if v == f64::NEG_INFINITY {
+        "-Infinity"
+    } else {
+        return None;
+    };
+    Some(JsonValue::String(s.to_string()))
+}
+
 /// `Kind::Array(_)` bucket: the eight hardcoded fast-paths (checked against
-/// the outer array `Type::` constant, unchanged from the pre-restructure
-/// flat match), falling back to the generic per-element decoder for any
-/// other array element type (e.g. `enum[]`, `hstore[]`).
+/// the outer array `Type::` constant), falling back to the generic per-element
+/// decoder for any other array element type (e.g. `enum[]`, `hstore[]`).
 fn extract_array_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
     match *col_type {
         ref t if *t == Type::INT2_ARRAY => try_extract::<Vec<Option<i16>>>(row, index, |v| {
@@ -278,11 +318,7 @@ fn extract_array_kind(col_type: &Type, row: &Row, index: usize) -> JsonValue {
         ref t if *t == Type::FLOAT4_ARRAY => try_extract::<Vec<Option<f32>>>(row, index, |v| {
             JsonValue::Array(
                 v.into_iter()
-                    .map(|e| {
-                        e.and_then(|f| serde_json::Number::from_f64(f as f64))
-                            .map(JsonValue::Number)
-                            .unwrap_or(JsonValue::Null)
-                    })
+                    .map(|e| e.map(float4_to_json).unwrap_or(JsonValue::Null))
                     .collect(),
             )
         }),
@@ -354,7 +390,8 @@ fn extract_string_or_null_fallback(row: &Row, index: usize) -> JsonValue {
 /// Safely convert i64 to JSON: numbers within JS safe integer range are
 /// JSON numbers; larger values become JSON strings to prevent precision loss.
 fn i64_to_json(v: i64) -> JsonValue {
-    if v.abs() <= JS_MAX_SAFE_INTEGER {
+    // `unsigned_abs`, not `abs`: `i64::MIN` has no positive counterpart.
+    if v.unsigned_abs() <= JS_MAX_SAFE_UINT {
         JsonValue::from(v)
     } else {
         JsonValue::String(v.to_string())
@@ -724,7 +761,7 @@ fn extract_composite_field_value(field_type: &Type, buf: &mut &[u8]) -> Option<J
 /// Format a raw byte buffer as JSON for the subset of simple PG types that
 /// can appear as range bounds in this plugin's test corpus (integers,
 /// numeric, date/timestamp). Falls back to Null for anything else.
-fn extract_simple_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
+pub(crate) fn extract_simple_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
     match *ty {
         Type::INT4 => i32::from_sql(ty, buf)
             .map(JsonValue::from)
@@ -735,14 +772,14 @@ fn extract_simple_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
         Type::NUMERIC => Decimal::from_sql(ty, buf)
             .map(|v| JsonValue::String(v.to_string()))
             .unwrap_or(JsonValue::Null),
-        Type::DATE => NaiveDate::from_sql(ty, buf)
-            .map(|v| JsonValue::String(v.format("%Y-%m-%d").to_string()))
+        Type::DATE => PgDate::from_sql(ty, buf)
+            .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
-        Type::TIMESTAMP => NaiveDateTime::from_sql(ty, buf)
-            .map(|v| JsonValue::String(v.format("%Y-%m-%d %H:%M:%S").to_string()))
+        Type::TIMESTAMP => PgTimestamp::from_sql(ty, buf)
+            .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
-        Type::TIMESTAMPTZ => chrono::DateTime::<chrono::Utc>::from_sql(ty, buf)
-            .map(|v| JsonValue::String(v.format("%Y-%m-%d %H:%M:%S").to_string()))
+        Type::TIMESTAMPTZ => PgTimestampTz::from_sql(ty, buf)
+            .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
         _ => JsonValue::Null,
     }
@@ -891,11 +928,7 @@ fn extract_simple_kind_from_bytes(ty: &Type, buf: &[u8]) -> JsonValue {
             .map(JsonValue::from)
             .unwrap_or(JsonValue::Null),
         _ if *ty == Type::FLOAT4 => f32::from_sql(ty, buf)
-            .map(|v| {
-                serde_json::Number::from_f64(v as f64)
-                    .map(JsonValue::Number)
-                    .unwrap_or(JsonValue::Null)
-            })
+            .map(float4_to_json)
             .unwrap_or(JsonValue::Null),
         _ if *ty == Type::FLOAT8 => f64::from_sql(ty, buf)
             .map(|v| {
@@ -1117,6 +1150,257 @@ impl<'a> FromSql<'a> for Money {
 impl From<Money> for JsonValue {
     fn from(value: Money) -> Self {
         i64_to_json(value.0)
+    }
+}
+
+/// Convert days-since-2000-01-01 to (astronomical_year, month, day) over the
+/// full Postgres DATE range (4713 BC – ~5.88M AD). Uses Howard Hinnant's
+/// `civil_from_days` algorithm (https://howardhinnant.github.io/date_algorithms.html),
+/// which operates in signed `i64` arithmetic — no modular u32 wrapping, so it
+/// covers the full range where the Neri-Schneider u32 algorithm collides past
+/// ~year 2.9M AD. Astronomical year 0 = 1 BC, matching chrono and the proleptic
+/// Gregorian calendar. `pub(crate)` so the sibling test module can exercise
+/// the algorithm directly (repo's TDD-for-parity convention).
+pub(crate) fn days_since_2000_to_ymd(days_since_2000: i64) -> (i64, u8, u8) {
+    // Howard Hinnant's civil_from_days (era-based, i64 arithmetic — no modular
+    // u32 wrapping, so it covers the full Postgres range). Input shifts:
+    // Postgres days since 2000-01-01 → +10957 → Unix days (1970-01-01) →
+    // +719468 → days since 0000-03-01 (Hinnant's epoch).
+    let z = days_since_2000 + 10_957 + 719_468; // days since 0000-03-01
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]: day of era
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe + era * 400; // astronomical year
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]: month index from March
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]: day of month
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = if m <= 2 { y + 1 } else { y }; // Jan/Feb belong to the prior year
+    (year, m as u8, d as u8)
+}
+
+/// Inverse of `days_since_2000_to_ymd` — (astronomical_year, month, day) → days
+/// since 2000-01-01. Uses Howard Hinnant's `days_from_civil` (i64 arithmetic).
+/// Exists for the round-trip property test that de-risks the algorithm; not
+/// called on the decode path.
+pub(crate) fn ymd_to_days_since_2000(year: i64, month: u8, day: u8) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }; // Jan/Feb belong to prior year
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400; // [0, 399]
+    let m = month as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as i64) - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    let z = era * 146_097 + doe - 719_468; // days since 1970-01-01
+    z - 10_957 // days since 2000-01-01
+}
+
+/// Format a year per chrono's `%Y` rule (chrono 0.4.45
+/// `src/format/formatting.rs::write_year`). The sign lives OUTSIDE the 4-digit
+/// field: 1000..=9999 → 4 digits no sign; 0..=999 → zero-padded to 4 no sign;
+/// <0 or >=10000 → `format!("{:+05}")` (forced sign + 4 zero-padded digits).
+/// This is the divergence jiff's `strftime` had (sign counted toward the
+/// width → `"-050"`; chrono → `"-0050"`). `pub(crate)` for direct unit testing.
+pub(crate) fn format_year_chrono(year: i64) -> String {
+    if (1000..=9999).contains(&year) {
+        format!("{year}")
+    } else if (0..=999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{year:+05}")
+    }
+}
+
+/// DATE: 4-byte big-endian i32 = days since 2000-01-01. Postgres reserves
+/// `i32::MAX`/`i32::MIN` as ±infinity sentinels; the old chrono path decoded
+/// these via `NaiveDate`, whose range check (±262143) rejected them → `Err` →
+/// `null`. The Neri-Schneider decode has no range check, so reject the
+/// sentinels explicitly to preserve that null (otherwise they'd decode to a
+/// ~5.88M-AD date string — a worse divergence than the one being fixed).
+pub(crate) struct PgDate {
+    year: i64,
+    month: u8,
+    day: u8,
+}
+
+impl<'a> FromSql<'a> for PgDate {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 4 {
+            return Err(format!("expected 4 bytes for DATE, got {}", raw.len()).into());
+        }
+        let days = i32::from_be_bytes(raw[0..4].try_into().unwrap());
+        if days == i32::MAX || days == i32::MIN {
+            return Err("infinity/-infinity sentinel not representable".into());
+        }
+        let (year, month, day) = days_since_2000_to_ymd(i64::from(days));
+        Ok(Self { year, month, day })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::DATE
+    }
+}
+
+impl From<PgDate> for JsonValue {
+    fn from(v: PgDate) -> Self {
+        JsonValue::String(format!(
+            "{}-{:02}-{:02}",
+            format_year_chrono(v.year),
+            v.month,
+            v.day
+        ))
+    }
+}
+
+/// TIME: 8-byte big-endian i64 = microseconds since midnight (0..86_400_000_000).
+/// Fractional seconds are truncated (matches chrono `%S`, not `TimeTz`'s
+/// `.ffffff` emission — this is the whole-seconds output contract).
+pub(crate) struct PgTime {
+    hrs: u8,
+    mins: u8,
+    secs: u8,
+}
+
+impl<'a> FromSql<'a> for PgTime {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 8 {
+            return Err(format!("expected 8 bytes for TIME, got {}", raw.len()).into());
+        }
+        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        if !(0..86_400_000_000).contains(&micros) {
+            return Err(format!("time microseconds out of range: {micros}").into());
+        }
+        let hrs = (micros / 3_600_000_000) as u8;
+        let rem = micros % 3_600_000_000;
+        let mins = (rem / 60_000_000) as u8;
+        let rem = rem % 60_000_000;
+        let secs = (rem / 1_000_000) as u8; // truncates fractional seconds
+        Ok(Self { hrs, mins, secs })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIME
+    }
+}
+
+impl From<PgTime> for JsonValue {
+    fn from(v: PgTime) -> Self {
+        JsonValue::String(format!("{:02}:{:02}:{:02}", v.hrs, v.mins, v.secs))
+    }
+}
+
+/// TIMESTAMP: 8-byte big-endian i64 = microseconds since 2000-01-01 00:00:00.
+/// `i64::MAX`/`i64::MIN` are ±infinity sentinels (rejected → null, same as
+/// the old chrono `NaiveDateTime` path). Output is the naive instant, no zone.
+pub(crate) struct PgTimestamp {
+    year: i64,
+    month: u8,
+    day: u8,
+    hrs: u8,
+    mins: u8,
+    secs: u8,
+}
+
+impl<'a> FromSql<'a> for PgTimestamp {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 8 {
+            return Err(format!("expected 8 bytes for TIMESTAMP, got {}", raw.len()).into());
+        }
+        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        if micros == i64::MAX || micros == i64::MIN {
+            return Err("infinity/-infinity sentinel not representable".into());
+        }
+        let days = micros.div_euclid(86_400_000_000);
+        let rem = micros.rem_euclid(86_400_000_000);
+        let (year, month, day) = days_since_2000_to_ymd(days);
+        let hrs = (rem / 3_600_000_000) as u8;
+        let rem = rem % 3_600_000_000;
+        let mins = (rem / 60_000_000) as u8;
+        let secs = (rem % 60_000_000 / 1_000_000) as u8;
+        Ok(Self {
+            year,
+            month,
+            day,
+            hrs,
+            mins,
+            secs,
+        })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMESTAMP
+    }
+}
+
+impl From<PgTimestamp> for JsonValue {
+    fn from(v: PgTimestamp) -> Self {
+        JsonValue::String(format!(
+            "{}-{:02}-{:02} {:02}:{:02}:{:02}",
+            format_year_chrono(v.year),
+            v.month,
+            v.day,
+            v.hrs,
+            v.mins,
+            v.secs
+        ))
+    }
+}
+
+/// TIMESTAMPTZ: identical wire format to TIMESTAMP (i64 micros since
+/// 2000-01-01 UTC). Output is the UTC instant formatted without a zone
+/// suffix, matching the old chrono `DateTime<Utc>` path. Separate type only
+/// so `accepts` can match `Type::TIMESTAMPTZ`.
+pub(crate) struct PgTimestampTz {
+    inner: PgTimestamp,
+}
+
+impl<'a> FromSql<'a> for PgTimestampTz {
+    fn from_sql(
+        _ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        if raw.len() < 8 {
+            return Err(format!("expected 8 bytes for TIMESTAMPTZ, got {}", raw.len()).into());
+        }
+        let micros = i64::from_be_bytes(raw[0..8].try_into().unwrap());
+        if micros == i64::MAX || micros == i64::MIN {
+            return Err("infinity/-infinity sentinel not representable".into());
+        }
+        let days = micros.div_euclid(86_400_000_000);
+        let rem = micros.rem_euclid(86_400_000_000);
+        let (year, month, day) = days_since_2000_to_ymd(days);
+        let hrs = (rem / 3_600_000_000) as u8;
+        let rem = rem % 3_600_000_000;
+        let mins = (rem / 60_000_000) as u8;
+        let secs = (rem % 60_000_000 / 1_000_000) as u8;
+        Ok(Self {
+            inner: PgTimestamp {
+                year,
+                month,
+                day,
+                hrs,
+                mins,
+                secs,
+            },
+        })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::TIMESTAMPTZ
+    }
+}
+
+impl From<PgTimestampTz> for JsonValue {
+    fn from(v: PgTimestampTz) -> Self {
+        JsonValue::from(v.inner)
     }
 }
 

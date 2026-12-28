@@ -12,6 +12,9 @@ pub mod binding;
 mod binding_tests;
 pub mod cancel;
 pub mod client;
+pub mod column_origins;
+#[cfg(test)]
+mod column_origins_tests;
 pub mod error;
 pub mod extract;
 #[cfg(test)]
@@ -27,4 +30,6 @@ pub mod settings;
 #[cfg(test)]
 #[path = "../tests/spatial/unit.rs"]
 mod spatial_tests;
+pub mod stream;
+pub mod turns;
 pub mod utils;

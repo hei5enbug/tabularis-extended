@@ -36,7 +36,7 @@ feature is not copied.
 
 | Package | ID | Version | Notes |
 |---|---|---|---|
-| PostgreSQL Plus | `postgresql-plus` | `1.0.0-rc.6+plus.1` | Service protocol; reads run in read-only transactions |
+| PostgreSQL Plus | `postgresql-plus` | `1.0.0-rc.18+plus.1` | Service protocol; reads run in read-only transactions; no Manual commit, use a write session |
 | SQL Server Plus | `sqlserver-plus` | `1.0.0-beta.3+plus.1` | Service protocol; Entra users through Azure CLI |
 | Cosmos DB for NoSQL | `cosmos-nosql` | `0.1.0` | Documents, paged queries, and connection metadata |
 | Spatial | `spatial` | `0.1.0` | UI plugin for PostGIS maps; it has no driver process |

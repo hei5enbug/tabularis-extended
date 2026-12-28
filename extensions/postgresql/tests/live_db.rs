@@ -30,6 +30,86 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 
 use serde_json::{json, Value};
 
+#[test]
+fn column_comments_round_trip_through_the_plugin() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let table = format!("live_comments_{}", uuid::Uuid::new_v4().simple());
+    plugin.call_ok("execute_query", json!({"params": params, "query": format!("CREATE TABLE public.\"{table}\" (id SERIAL PRIMARY KEY, email TEXT NOT NULL DEFAULT 'unknown' UNIQUE)")}));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let baseline = plugin.call_ok(
+            "get_columns",
+            json!({"params": params, "table": table, "schema": "public"}),
+        );
+        let original = json!({"name": "email", "data_type": "TEXT", "is_nullable": false, "is_pk": false,
+            "is_auto_increment": false, "default_value": "'unknown'::text"});
+        let mut old = original.clone();
+        for text in [Some("Customer's email\\path\n日本語"), Some("new"), None] {
+            let mut new = original.clone();
+            new["comment"] = json!(text);
+            let sql = plugin.call_ok(
+                "get_alter_column_sql",
+                json!({"table": table, "schema": "public", "old_column": old, "new_column": new}),
+            );
+            assert_eq!(sql.as_array().unwrap().len(), 1);
+            for statement in sql.as_array().unwrap() {
+                plugin.call_ok(
+                    "execute_query",
+                    json!({"params": params, "query": statement}),
+                );
+            }
+            let mut columns = plugin.call_ok(
+                "get_columns",
+                json!({"params": params, "table": table, "schema": "public"}),
+            );
+            let email = columns
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|c| c["name"] == "email")
+                .unwrap();
+            assert_eq!(email.get("comment").unwrap_or(&Value::Null), &json!(text));
+            email.as_object_mut().unwrap().remove("comment");
+            assert_eq!(columns, baseline);
+            old = new;
+        }
+        let mut added = original;
+        added["name"] = json!("notes");
+        added["comment"] = json!("New column's note");
+        let sql = plugin.call_ok(
+            "get_add_column_sql",
+            json!({"table": table, "column": added}),
+        );
+        assert_eq!(sql.as_array().unwrap().len(), 2);
+        for statement in sql.as_array().unwrap() {
+            plugin.call_ok(
+                "execute_query",
+                json!({"params": params, "query": statement}),
+            );
+        }
+        let columns = plugin.call_ok(
+            "get_columns",
+            json!({"params": params, "table": table, "schema": "public"}),
+        );
+        assert_eq!(
+            columns
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["name"] == "notes")
+                .unwrap()["comment"],
+            "New column's note"
+        );
+    }));
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE public.\"{table}\"")}),
+    );
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
 fn env_or(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
 }
@@ -73,8 +153,8 @@ impl Plugin {
         }
     }
 
-    /// Send one JSON-RPC request and return its parsed response.
-    fn call(&mut self, method: &str, params: Value) -> Value {
+    /// Send one JSON-RPC request without waiting for its response.
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({
@@ -89,13 +169,22 @@ impl Plugin {
             .write_all(line.as_bytes())
             .expect("write to plugin stdin");
         self.stdin.flush().expect("flush plugin stdin");
+        id
+    }
 
+    /// Read the next response the plugin wrote.
+    fn read(&mut self) -> Value {
         let mut response_line = String::new();
         self.stdout
             .read_line(&mut response_line)
             .expect("read from plugin stdout");
-        let response: Value =
-            serde_json::from_str(response_line.trim()).expect("parse JSON-RPC response");
+        serde_json::from_str(response_line.trim()).expect("parse JSON-RPC response")
+    }
+
+    /// Send one JSON-RPC request and return its parsed response.
+    fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        let response = self.read();
         assert_eq!(
             response.get("id").and_then(Value::as_u64),
             Some(id),
@@ -127,6 +216,88 @@ impl Drop for Plugin {
 }
 
 #[test]
+fn a_release_sent_after_a_manual_commit_query_runs_after_it() {
+    let mut plugin = Plugin::spawn();
+    let session = format!("live-order-{}", uuid::Uuid::new_v4().simple());
+    // Sent back to back: the release must not reach the session first, or
+    // the query would pin a transaction nobody releases.
+    let query = plugin.send(
+        "execute_query",
+        json!({"params": conn_params(), "query": "SELECT pg_sleep(0.5)",
+            "session_id": session, "manual_commit": true}),
+    );
+    let release = plugin.send("release_session", json!({"session_id": session}));
+
+    let first = plugin.read();
+    let second = plugin.read();
+
+    assert_eq!(first["id"].as_u64(), Some(query), "the query answers first");
+    assert_eq!(first["result"]["in_transaction"], json!(true));
+    assert_eq!(second["id"].as_u64(), Some(release));
+    let state = plugin.call_ok("get_session_state", json!({"session_id": session}));
+    assert_eq!(state["in_transaction"], json!(false), "nothing left pinned");
+}
+
+#[test]
+fn cte_pagination_preserves_writes_and_pages_reads() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let mut run = |query: &str, page: u32| {
+        let reply = plugin.call_ok(
+            "execute_query",
+            json!({"params": params, "session_id": "cte-pages", "query": query, "limit": 1, "page": page}),
+        );
+        assert!(reply.get("error").is_none(), "{reply}");
+        reply["result"].clone()
+    };
+    run("BEGIN", 1);
+    run(
+        "CREATE TEMP TABLE cte_items (id int PRIMARY KEY, hits int DEFAULT 0)",
+        1,
+    );
+    let inserted = run(
+        "WITH src(id) AS (VALUES (1), (2)) INSERT INTO cte_items (id) SELECT id FROM src
+         ON CONFLICT DO NOTHING RETURNING id",
+        1,
+    );
+    assert_eq!(inserted["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(inserted["truncated"], true);
+    assert_eq!(inserted.get("pagination"), Some(&Value::Null));
+
+    for sql in [
+        "WITH src AS (TABLE cte_items) SELECT id FROM src ORDER BY id",
+        "WITH src AS (SELECT id AS into FROM cte_items) SELECT src.into FROM src ORDER BY src.into",
+        r#"WITH U&"s\0072c"(u&"i!0064" UESCAPE '!') AS (SELECT id FROM cte_items) SELECT id FROM src ORDER BY id"#,
+    ] {
+        let second = run(sql, 2);
+        assert_eq!(second["rows"], json!([[2]]), "{sql}");
+        assert_eq!(second["pagination"]["page"], 2);
+    }
+
+    let copied = run(
+        "WITH src AS (TABLE cte_items) SELECT id AS into INTO TEMP cte_copy FROM src",
+        1,
+    );
+    assert_eq!(copied.get("pagination"), Some(&Value::Null));
+    assert_eq!(
+        run("SELECT count(*) FROM cte_copy", 1)["rows"],
+        json!([[2]])
+    );
+
+    let changed = run(
+        "WITH changed AS (UPDATE cte_items SET hits = hits + 1 RETURNING id)
+         SELECT id FROM changed ORDER BY id",
+        1,
+    );
+    assert_eq!(changed["rows"], json!([[1]]));
+    assert_eq!(changed["truncated"], true);
+    assert_eq!(changed.get("pagination"), Some(&Value::Null));
+    let stored = run("SELECT count(*), min(hits), max(hits) FROM cte_items", 1);
+    assert_eq!(stored["rows"], json!([[2, 1, 1]]));
+    run("ROLLBACK", 1);
+}
+
+#[test]
 fn test_connection_succeeds_against_live_database() {
     let mut plugin = Plugin::spawn();
     plugin.call_ok("test_connection", json!({ "params": conn_params() }));
@@ -145,6 +316,153 @@ fn execute_query_returns_rows_from_live_database() {
         .expect("rows array");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0][0], json!(1));
+}
+
+#[test]
+fn float4_values_use_short_decimals_in_scalars_arrays_and_composites() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "CREATE TABLE IF NOT EXISTS live_float4_values (price real, prices real[])",
+        }),
+    );
+    let result = plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "SELECT 89.9::real, 59.99::real, 29.5::real, -89.9::real, \
+                       1.2345678::real, NULL::real, 'NaN'::real, 'Infinity'::real, \
+                       ARRAY[89.9::real, NULL, 59.99::real], \
+                       ROW(89.9::real, ARRAY[59.99::real, NULL])::live_float4_values, \
+                       89.9000015258789::double precision",
+        }),
+    );
+    assert_eq!(
+        result["rows"],
+        json!([[89.9, 59.99, 29.5, -89.9, 1.2345678, null, null, null,
+            [89.9, null, 59.99], {"price": 89.9, "prices": [59.99, null]},
+            89.9000015258789]]),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": "DROP TABLE live_float4_values"}),
+    );
+}
+
+#[test]
+fn real_row_identity_allows_update_and_delete_with_short_decimals() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    for primary_key in ["", ", PRIMARY KEY (price)", ", PRIMARY KEY (price, id)"] {
+        plugin.call_ok(
+            "execute_query",
+            json!({"params": params, "query": "DROP TABLE IF EXISTS live_float4_identity"}),
+        );
+        plugin.call_ok(
+            "execute_query",
+            json!({
+                "params": params,
+                "query": format!("CREATE TABLE live_float4_identity \
+                    (price real, id integer, label text{primary_key})"),
+            }),
+        );
+        for value in [
+            89.9f32,
+            f32::from_bits(0x15ae43fd),
+            -f32::from_bits(0x15ae43fd),
+        ] {
+            plugin.call_ok(
+                "insert_record",
+                json!({
+                    "params": params, "table": "live_float4_identity", "schema": "public",
+                    "data": {"price": value, "id": 1, "label": "before"},
+                }),
+            );
+            let row = plugin.call_ok(
+                "execute_query",
+                json!({"params": params, "query": "SELECT price FROM live_float4_identity"}),
+            );
+            let price = &row["rows"][0][0];
+            assert_eq!((price.as_f64().unwrap() as f32).to_bits(), value.to_bits());
+            let mut pk_map = match primary_key {
+                "" => json!({"price": price, "id": 1, "label": "before"}),
+                ", PRIMARY KEY (price)" => json!({"price": price}),
+                _ => json!({"price": price, "id": 1}),
+            };
+            let updated = plugin.call_ok(
+                "update_record",
+                json!({
+                    "params": params, "table": "live_float4_identity", "schema": "public",
+                    "pk_map": pk_map, "col_name": "label", "new_val": "after",
+                }),
+            );
+            assert_eq!(
+                updated,
+                json!(1),
+                "REAL value must identify the row: {value}"
+            );
+            if primary_key.is_empty() {
+                pk_map["label"] = json!("after");
+            }
+            let deleted = plugin.call_ok(
+                "delete_record",
+                json!({
+                    "params": params, "table": "live_float4_identity", "schema": "public",
+                    "pk_map": pk_map,
+                }),
+            );
+            assert_eq!(deleted, json!(1));
+        }
+        plugin.call_ok(
+            "execute_query",
+            json!({"params": params, "query": "DROP TABLE live_float4_identity"}),
+        );
+    }
+}
+
+#[test]
+fn keyless_real_two_column_update_accepts_string_identity() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    for query in [
+        "DROP TABLE IF EXISTS live_float4_keyless_edit",
+        "CREATE TABLE live_float4_keyless_edit (price real, label text)",
+        "INSERT INTO live_float4_keyless_edit VALUES (89.9, 'a')",
+    ] {
+        plugin.call_ok("execute_query", json!({"params": params, "query": query}));
+    }
+    let mut identity = json!({"price": 89.9, "label": "a"});
+    let edited_price = json!("59.99");
+    let first = plugin.call_ok(
+        "update_record",
+        json!({
+            "params": params, "table": "live_float4_keyless_edit", "schema": "public",
+            "pk_map": identity, "col_name": "price", "new_val": edited_price,
+        }),
+    );
+    assert_eq!(first, json!(1), "price update");
+    // The next keyless step carries the editor's string without re-reading the row.
+    identity["price"] = edited_price;
+    let second = plugin.call_ok(
+        "update_record",
+        json!({
+            "params": params, "table": "live_float4_keyless_edit", "schema": "public",
+            "pk_map": identity, "col_name": "label", "new_val": "b",
+        }),
+    );
+    assert_eq!(second, json!(1), "label update with string REAL identity");
+    let result = plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": "SELECT price, label FROM live_float4_keyless_edit"}),
+    );
+    assert_eq!(result["rows"], json!([[59.99, "b"]]));
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": "DROP TABLE live_float4_keyless_edit"}),
+    );
 }
 
 // Coverage for #66: `tokio_postgres::Error`'s own `Display` impl prints the
@@ -2175,4 +2493,1761 @@ async fn psql_scalar(params: &Value, sql: &str) -> String {
         .output()
         .expect("failed to run psql");
     String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Selecting a schema in the UI must prepend it onto the connection's *base*
+/// `search_path` rather than overwriting it (#51), so an unqualified query
+/// against an object in a different schema still resolves. The base is what the
+/// connection started with (default, `ALTER ROLE`/`ALTER DATABASE`, or the
+/// `startup_script`) — captured once at pool creation — NOT a mid-session `SET`.
+///
+/// This test uses `startup_script` to establish the base (the real
+/// per-connection override mechanism), so the snapshot captures schema b as
+/// the configured environment. It then verifies (1) the prepend preserves b
+/// as a fallback, (2) repeated selections with different schemas do NOT
+/// accumulate (the regression the snapshot prevents: a recycled connection
+/// stacking prior selections into the path and resolving unqualified names to
+/// the wrong schema).
+#[test]
+fn selecting_a_schema_prepends_onto_search_path_not_overwrites() {
+    let mut plugin = Plugin::spawn();
+
+    // Create the schemas and b_table with the default pool (no startup script).
+    let setup_params = conn_params();
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": setup_params,
+            "query": "CREATE SCHEMA IF NOT EXISTS live_db_path_a",
+        }),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": setup_params,
+            "query": "CREATE SCHEMA IF NOT EXISTS live_db_path_b",
+        }),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": setup_params,
+            "query": "CREATE TABLE IF NOT EXISTS live_db_path_b.b_table (id int)",
+        }),
+    );
+    // Truncate so repeated runs don't accumulate rows (no PK, so ON CONFLICT
+    // can't dedupe).
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": setup_params,
+            "query": "TRUNCATE live_db_path_b.b_table",
+        }),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": setup_params,
+            "query": "INSERT INTO live_db_path_b.b_table VALUES (1)",
+        }),
+    );
+
+    // A dedicated pool whose startup script sets the base search_path to
+    // include schema b. The startup_script is in the pool cache key, so this
+    // gets its own pool whose base snapshot (captured post-script) is
+    // `live_db_path_b, public`. A mid-session SET would NOT be captured as
+    // the base — the script is the correct way to configure the environment.
+    let mut params = conn_params();
+    params["startup_script"] = json!("SET search_path = live_db_path_b, public");
+
+    // (1) Prepend preserves the base: selecting schema a must keep schema b on
+    // the path so the unqualified b_table still resolves. The old overwrite
+    // dropped b and made this error with "relation b_table does not exist".
+    let result = plugin.call_ok(
+        "execute_query_batch",
+        json!({
+            "params": params,
+            "queries": [
+                "SELECT id FROM b_table",
+                "SELECT current_setting('search_path') AS current_path",
+            ],
+            "schema": "live_db_path_a",
+        }),
+    );
+    let results = result
+        .as_array()
+        .expect("execute_query_batch returns an array of per-statement results");
+
+    let probe = &results[0];
+    assert!(
+        probe.get("error").map(Value::is_null).unwrap_or(false),
+        "unqualified b_table should resolve through the preserved base search_path, \
+        got error: {:?}",
+        probe.get("error")
+    );
+    let probe_rows = probe
+        .pointer("/result/rows")
+        .and_then(Value::as_array)
+        .expect("probe rows");
+    assert_eq!(probe_rows.len(), 1, "b_table has one row");
+    assert_eq!(probe_rows[0][0], json!(1));
+
+    let path_result = &results[1];
+    assert!(
+        path_result
+            .get("error")
+            .map(Value::is_null)
+            .unwrap_or(false),
+        "current_setting('search_path') should succeed, got: {:?}",
+        path_result.get("error")
+    );
+    let path_rows = path_result
+        .pointer("/result/rows")
+        .and_then(Value::as_array)
+        .expect("path rows");
+    let current_path = path_rows[0][0].as_str().expect("search_path is a string");
+    assert!(
+        current_path.starts_with("live_db_path_a"),
+        "selected schema should be prepended first, got: {current_path}"
+    );
+    assert!(
+        current_path.contains("live_db_path_b"),
+        "base search_path (live_db_path_b) should be preserved as fallback, got: {current_path}"
+    );
+
+    // (2) No accumulation across recycled connections: select a DIFFERENT
+    // schema, then select a again. The path must always be
+    // `<selected>, live_db_path_b, public` — the base — never
+    // `<selected>, <other_selected>, live_db_path_b, public`. The old
+    // prepend-without-snapshot stacked prior selections (a leaked into a later
+    // b-selection's path), resolving unqualified names to the wrong schema.
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "SELECT 1",
+            "schema": "live_db_path_b",
+        }),
+    );
+    let result = plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "SELECT current_setting('search_path') AS current_path",
+            "schema": "live_db_path_a",
+        }),
+    );
+    let rows = result.get("rows").and_then(Value::as_array).expect("rows");
+    let final_path = rows[0][0].as_str().expect("search_path is a string");
+    assert_eq!(
+        final_path, "live_db_path_a, live_db_path_b, public",
+        "prepend must build on the stable base, not accumulate prior selections; got: {final_path}"
+    );
+
+    // Clean up the schemas so repeated runs stay tidy.
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": setup_params,
+            "query": "DROP SCHEMA IF EXISTS live_db_path_a CASCADE",
+        }),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": setup_params,
+            "query": "DROP SCHEMA IF EXISTS live_db_path_b CASCADE",
+        }),
+    );
+}
+
+/// `get_materialized_view_definition` was a `not_implemented` stub (#32),
+/// returning a `-32601` error while the host actively called it. Now returns
+/// the view's DDL via `pg_get_viewdef`, matching the regular
+/// `get_view_definition` handler. The builtin driver has a known bug
+/// (`$1::regclass` fails with "error serializing parameter 0" on PG 16);
+/// the plugin uses the working `($1::text)::regclass` pattern — the same one
+/// the builtin's own regular-view handler uses — so the plugin succeeds where
+/// the builtin fails. A tabularis companion issue
+/// (https://github.com/TabularisDB/tabularis/issues/1060) tracks fixing the
+/// builtin's `$1::regclass` → `($1::text)::regclass` and flipping the
+/// `#[ignore]` parity test to expect success.
+#[test]
+fn get_materialized_view_definition_returns_ddl_not_not_implemented() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+
+    // Self-contained: create a schema and materialized view, idempotent.
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "CREATE SCHEMA IF NOT EXISTS live_db_matview_def_test",
+        }),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "DROP MATERIALIZED VIEW IF EXISTS live_db_matview_def_test.mv_sample",
+        }),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "CREATE MATERIALIZED VIEW live_db_matview_def_test.mv_sample AS SELECT 1 AS id, 'hello' AS label",
+        }),
+    );
+
+    let result = plugin.call_ok(
+        "get_materialized_view_definition",
+        json!({
+            "params": params,
+            "view_name": "mv_sample",
+            "schema": "live_db_matview_def_test",
+        }),
+    );
+    let definition = result
+        .as_str()
+        .expect("materialized view definition is a string");
+    assert!(
+        definition
+            .starts_with("CREATE MATERIALIZED VIEW \"live_db_matview_def_test\".\"mv_sample\" AS"),
+        "definition should start with the CREATE MATERIALIZED VIEW prefix, got: {definition}"
+    );
+    assert!(
+        definition.contains("SELECT 1 AS id"),
+        "definition should contain the view's SELECT body, got: {definition}"
+    );
+
+    // Clean up.
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "DROP SCHEMA IF EXISTS live_db_matview_def_test CASCADE",
+        }),
+    );
+}
+
+/// A foreign key into another schema reports that schema as `ref_schema`
+/// from both `get_foreign_keys` and `get_all_foreign_keys_batch`, so the
+/// host doesn't qualify `ref_table` with the source schema.
+#[test]
+fn foreign_keys_report_the_referenced_schema_for_cross_schema_references() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+
+    for query in [
+        "DROP SCHEMA IF EXISTS live_db_fk_ref CASCADE",
+        "DROP SCHEMA IF EXISTS live_db_fk_src CASCADE",
+        "CREATE SCHEMA live_db_fk_ref",
+        "CREATE SCHEMA live_db_fk_src",
+        "CREATE TABLE live_db_fk_ref.parent (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE live_db_fk_src.child \
+         (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES live_db_fk_ref.parent(id))",
+    ] {
+        plugin.call_ok("execute_query", json!({"params": params, "query": query}));
+    }
+
+    let fks = plugin.call_ok(
+        "get_foreign_keys",
+        json!({"params": params, "table": "child", "schema": "live_db_fk_src"}),
+    );
+    assert_eq!(fks[0]["ref_table"], json!("parent"));
+    assert_eq!(fks[0]["ref_schema"], json!("live_db_fk_ref"));
+
+    let batch = plugin.call_ok(
+        "get_all_foreign_keys_batch",
+        json!({"params": params, "schema": "live_db_fk_src"}),
+    );
+    assert_eq!(batch["child"][0]["ref_schema"], json!("live_db_fk_ref"));
+
+    for query in [
+        "DROP SCHEMA IF EXISTS live_db_fk_src CASCADE",
+        "DROP SCHEMA IF EXISTS live_db_fk_ref CASCADE",
+    ] {
+        plugin.call_ok("execute_query", json!({"params": params, "query": query}));
+    }
+}
+
+/// A nonexistent materialized view surfaces a clean error, not a silent
+/// success or a crash — the `($1::text)::regclass` cast raises a PostgreSQL
+/// error that maps to a -32603 response. Mirrors the existing
+/// `get_table_ddl_reports_an_error_for_a_missing_table` pattern.
+#[test]
+fn get_materialized_view_definition_reports_an_error_for_a_missing_view() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+
+    let response = plugin.call(
+        "get_materialized_view_definition",
+        json!({
+            "params": params,
+            "view_name": "this_view_does_not_exist",
+            "schema": "public",
+        }),
+    );
+    let error = response
+        .get("error")
+        .expect("missing mat view should return an error, not a result");
+    assert_eq!(
+        error.get("code").and_then(Value::as_i64),
+        Some(-32603),
+        "error code should be -32603, got: {:?}",
+        error
+    );
+}
+
+/// A regular view name passed to `get_materialized_view_definition` must
+/// return a "not found" error, not the regular view's DDL wrapped as
+/// `CREATE MATERIALIZED VIEW` (the `relkind = 'm'` filter prevents this).
+#[test]
+fn get_materialized_view_definition_rejects_a_regular_view() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+
+    // Create a regular view with a known name.
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "CREATE OR REPLACE VIEW public.live_db_regular_v AS SELECT 1 AS x",
+        }),
+    );
+
+    let response = plugin.call(
+        "get_materialized_view_definition",
+        json!({
+            "params": params,
+            "view_name": "live_db_regular_v",
+            "schema": "public",
+        }),
+    );
+    let error = response
+        .get("error")
+        .expect("a regular view should not be treated as a materialized view");
+    assert_eq!(
+        error.get("code").and_then(Value::as_i64),
+        Some(-32603),
+        "regular view should get -32603 'not found', got: {:?}",
+        error
+    );
+
+    // Clean up.
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": "DROP VIEW IF EXISTS public.live_db_regular_v",
+        }),
+    );
+}
+
+#[test]
+fn database_operations_use_the_explicit_target_even_when_a_uri_names_another_database() {
+    let mut plugin = Plugin::spawn();
+    let admin = conn_params();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let base = format!("operations_base_{suffix}");
+    let target = format!("operations_target_{suffix}");
+    for name in [&base, &target] {
+        plugin.call_ok(
+            "execute_query",
+            json!({"params":admin,"query":format!("CREATE DATABASE \"{name}\"")}),
+        );
+    }
+    let mut base_params = admin.clone();
+    base_params["database"] = json!(base);
+    let mut target_params = admin.clone();
+    target_params["database"] = json!(target);
+    for params in [&base_params, &target_params] {
+        for query in [
+            "CREATE TABLE marker (id INTEGER)",
+            "INSERT INTO marker VALUES (1)",
+        ] {
+            plugin.call_ok("execute_query", json!({"params":params,"query":query}));
+        }
+    }
+    let mut uri_params = target_params.clone();
+    uri_params["connection_string"] = json!(format!(
+        "host={} port={} user={} password={} dbname={}",
+        admin["host"].as_str().unwrap(),
+        admin["port"],
+        admin["username"].as_str().unwrap(),
+        admin["password"].as_str().unwrap(),
+        base
+    ));
+    plugin.call_ok(
+        "database_operation",
+        json!({"params":uri_params,"operation":"truncate"}),
+    );
+    let target_rows = plugin.call_ok(
+        "execute_query",
+        json!({"params":target_params,"query":"SELECT * FROM marker"}),
+    );
+    assert!(target_rows["rows"].as_array().unwrap().is_empty());
+    let base_marker = plugin.call_ok(
+        "execute_query",
+        json!({"params":uri_params,"query":"SELECT id, pg_backend_pid() FROM marker"}),
+    );
+    assert_eq!(base_marker["rows"][0][0], 1);
+    plugin.call_ok(
+        "database_operation",
+        json!({"params":uri_params,"operation":"empty"}),
+    );
+    let tables = plugin.call_ok(
+        "get_tables",
+        json!({"params":target_params,"schema":"public"}),
+    );
+    assert!(tables.as_array().unwrap().is_empty());
+    plugin.call_ok(
+        "database_operation",
+        json!({"params":uri_params,"operation":"drop"}),
+    );
+    // The marker and its pooled connection survive every operation.
+    let base_rows = plugin.call_ok(
+        "execute_query",
+        json!({"params":uri_params,"query":"SELECT id, pg_backend_pid() FROM marker"}),
+    );
+    assert_eq!(
+        base_rows["rows"], base_marker["rows"],
+        "the original database's pool should retain the same backend"
+    );
+    // Both the discrete and connection-string pools point to base this time.
+    uri_params["database"] = json!(base);
+    plugin.call_ok(
+        "database_operation",
+        json!({"params":uri_params,"operation":"drop"}),
+    );
+}
+
+fn write_sql_file(sql: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("import_{}.sql", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&path, sql).expect("write sql file");
+    path
+}
+
+fn import_sql(plugin: &mut Plugin, params: &Value, sql: &str) -> Value {
+    let path = write_sql_file(sql);
+    let response = plugin.call(
+        "import_database_sql",
+        json!({"params": params, "file_path": path, "create_database": false}),
+    );
+    let _ = std::fs::remove_file(path);
+    response
+}
+
+fn import_error(response: &Value) -> String {
+    response["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected an import error, got {response}"))
+        .to_string()
+}
+
+fn scalar(plugin: &mut Plugin, params: &Value, query: &str) -> Value {
+    let result = plugin.call_ok("execute_query", json!({"params": params, "query": query}));
+    result["rows"][0][0].clone()
+}
+
+fn drop_tables(plugin: &mut Plugin, params: &Value, tables: &[&str]) {
+    for table in tables {
+        plugin.call_ok(
+            "execute_query",
+            json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\" CASCADE")}),
+        );
+    }
+}
+
+#[test]
+fn import_database_sql_commits_every_statement_and_reports_the_count() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_ok_{}", uuid::Uuid::new_v4().simple());
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        &format!(
+            "-- dump\nCREATE TABLE {t} (id int PRIMARY KEY, note text);\n\
+             INSERT INTO {t} VALUES (1, 'a;b'), (2, 'it''s');\n\
+             CREATE FUNCTION {t}_f() RETURNS int LANGUAGE plpgsql AS $$ BEGIN PERFORM 1; RETURN 2; END; $$;\n\
+             INSERT INTO {t} VALUES (3, {t}_f()::text);\n"
+        ),
+    );
+    assert_eq!(response["result"]["statements"], 4, "{response}");
+    assert_eq!(
+        scalar(&mut plugin, &params, &format!("SELECT count(*) FROM {t}")),
+        3
+    );
+    assert_eq!(
+        scalar(
+            &mut plugin,
+            &params,
+            &format!("SELECT note FROM {t} WHERE id = 2")
+        ),
+        "it's"
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP FUNCTION {t}_f()")}),
+    );
+    drop_tables(&mut plugin, &params, &[&t]);
+}
+
+#[test]
+fn import_database_sql_rolls_everything_back_when_a_statement_fails() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_atomic_{}", uuid::Uuid::new_v4().simple());
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        &format!(
+            "CREATE TABLE {t} (id int PRIMARY KEY);\nINSERT INTO {t} VALUES (1);\n\
+             INSERT INTO {t} VALUES (1);\nINSERT INTO {t} VALUES (2);\n"
+        ),
+    );
+    let error = import_error(&response);
+    assert!(error.contains("Error at statement 3 (line 3)"), "{error}");
+    assert!(error.contains("duplicate key"), "{error}");
+    assert!(
+        error.contains(&format!("INSERT INTO {t} VALUES (1)")),
+        "{error}"
+    );
+    let exists = scalar(
+        &mut plugin,
+        &params,
+        &format!("SELECT to_regclass('public.{t}') IS NOT NULL"),
+    );
+    assert_eq!(
+        exists, false,
+        "the CREATE TABLE before the failure must be rolled back"
+    );
+}
+
+#[test]
+fn import_database_sql_leaves_the_connection_usable_after_a_failure() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        "SELECT 1;\nSELECT * FROM imp_no_such_table;\n",
+    );
+    assert!(import_error(&response).contains("statement 2"));
+    assert_eq!(scalar(&mut plugin, &params, "SELECT 1"), 1);
+    let again = import_sql(&mut plugin, &params, "SELECT 1;");
+    assert_eq!(again["result"]["statements"], 1);
+}
+
+#[test]
+fn import_database_sql_defers_constraints_for_the_whole_file() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let s = uuid::Uuid::new_v4().simple().to_string();
+    let (parent, child) = (format!("imp_parent_{s}"), format!("imp_child_{s}"));
+    let sql = format!(
+        "CREATE TABLE {parent} (id int PRIMARY KEY);\n\
+         CREATE TABLE {child} (id int, pid int REFERENCES {parent}(id) DEFERRABLE INITIALLY IMMEDIATE);\n\
+         INSERT INTO {child} VALUES (1, 10);\nINSERT INTO {parent} VALUES (10);\n"
+    );
+    let response = import_sql(&mut plugin, &params, &sql);
+    assert_eq!(response["result"]["statements"], 4, "{response}");
+    drop_tables(&mut plugin, &params, &[&child, &parent]);
+
+    let broken = import_sql(
+        &mut plugin,
+        &params,
+        &format!(
+            "CREATE TABLE {parent} (id int PRIMARY KEY);\n\
+             CREATE TABLE {child} (id int, pid int REFERENCES {parent}(id) DEFERRABLE INITIALLY IMMEDIATE);\n\
+             INSERT INTO {child} VALUES (1, 99);\n"
+        ),
+    );
+    let error = import_error(&broken);
+    assert!(
+        error.starts_with("Deferred constraint check failed, nothing was imported"),
+        "{error}"
+    );
+    assert!(error.contains("foreign key"), "{error}");
+    let exists = scalar(
+        &mut plugin,
+        &params,
+        &format!("SELECT to_regclass('public.{parent}') IS NOT NULL"),
+    );
+    assert_eq!(
+        exists, false,
+        "a deferred violation at COMMIT must leave nothing behind"
+    );
+}
+
+#[test]
+fn import_database_sql_ignores_begin_and_commit_so_a_later_failure_still_rolls_back() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_commit_{}", uuid::Uuid::new_v4().simple());
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        &format!(
+            "BEGIN;\nCREATE TABLE {t} (id int PRIMARY KEY);\nINSERT INTO {t} VALUES (1);\nCOMMIT;\n\
+             BEGIN;\nINSERT INTO {t} VALUES (1);\nCOMMIT;\n"
+        ),
+    );
+    assert!(
+        import_error(&response).contains("duplicate key"),
+        "{response}"
+    );
+    let exists = scalar(
+        &mut plugin,
+        &params,
+        &format!("SELECT to_regclass('public.{t}') IS NOT NULL"),
+    );
+    assert_eq!(
+        exists, false,
+        "the first COMMIT in the file must not make the import partially durable"
+    );
+}
+
+#[test]
+fn import_database_sql_rejects_rollback_copy_stdin_and_meta_commands() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_rej_{}", uuid::Uuid::new_v4().simple());
+    for (sql, expect) in [
+        ("ROLLBACK;", "ROLLBACK is not allowed"),
+        (
+            "COPY pg_class FROM stdin;\n1\t2\n\\.\n",
+            "is not supported in an import",
+        ),
+        ("\\connect other\nSELECT 1;", "meta-commands"),
+        ("SET standard_conforming_strings = off;", "must stay on"),
+    ] {
+        let response = import_sql(
+            &mut plugin,
+            &params,
+            &format!("CREATE TABLE {t} (id int);\n{sql}"),
+        );
+        let error = import_error(&response);
+        assert!(error.contains(expect), "{sql:?}: {error}");
+        assert!(
+            error.starts_with("Error at statement 2"),
+            "{sql:?}: {error}"
+        );
+        let exists = scalar(
+            &mut plugin,
+            &params,
+            &format!("SELECT to_regclass('public.{t}') IS NOT NULL"),
+        );
+        assert_eq!(
+            exists, false,
+            "{sql:?}: earlier statements must be rolled back"
+        );
+    }
+}
+
+#[test]
+fn import_database_sql_does_not_leak_session_settings_to_later_queries() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let before = scalar(&mut plugin, &params, "SHOW work_mem");
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        "SET work_mem = '123MB';\nSELECT set_config('application_name', 'leaked', false);\n",
+    );
+    assert_eq!(response["result"]["statements"], 2, "{response}");
+    for _ in 0..8 {
+        assert_eq!(scalar(&mut plugin, &params, "SHOW work_mem"), before);
+        assert_ne!(
+            scalar(&mut plugin, &params, "SHOW application_name"),
+            "leaked"
+        );
+    }
+}
+
+#[test]
+fn import_database_sql_resolves_unqualified_names_in_the_requested_schema() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let schema = format!("imp_schema_{}", uuid::Uuid::new_v4().simple());
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("CREATE SCHEMA \"{schema}\"")}),
+    );
+    let path =
+        write_sql_file("CREATE TABLE only_here (id int);\nINSERT INTO only_here VALUES (7);\n");
+    let response = plugin.call(
+        "import_database_sql",
+        json!({"params": params, "file_path": path, "create_database": false, "schema": schema}),
+    );
+    let _ = std::fs::remove_file(path);
+    assert_eq!(response["result"]["statements"], 2, "{response}");
+    assert_eq!(
+        scalar(
+            &mut plugin,
+            &params,
+            &format!("SELECT id FROM \"{schema}\".only_here")
+        ),
+        7
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP SCHEMA \"{schema}\" CASCADE")}),
+    );
+}
+
+#[test]
+fn import_database_sql_quotes_a_hostile_schema_name_instead_of_executing_it() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let path = write_sql_file("SELECT 1;");
+    let response = plugin.call(
+        "import_database_sql",
+        json!({"params": params, "file_path": path, "schema": "x\"; DROP TABLE victim; --"}),
+    );
+    let _ = std::fs::remove_file(path);
+    assert_eq!(response["result"]["statements"], 1, "{response}");
+}
+
+#[test]
+fn import_database_sql_reports_bad_requests_without_touching_the_database() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let missing = plugin.call(
+        "import_database_sql",
+        json!({"params": params, "file_path": "/nonexistent/x.sql"}),
+    );
+    assert!(import_error(&missing).contains("Failed to open SQL file"));
+    let no_path = plugin.call("import_database_sql", json!({"params": params}));
+    assert!(import_error(&no_path).contains("file_path"));
+    let create = plugin.call(
+        "import_database_sql",
+        json!({"params": params, "file_path": "/x", "create_database": true}),
+    );
+    assert!(import_error(&create).contains("creating a database"));
+    let mut read_only = params.clone();
+    read_only["read_only"] = json!(true);
+    let ro_table = format!("imp_ro_{}", uuid::Uuid::new_v4().simple());
+    let ro = import_sql(
+        &mut plugin,
+        &read_only,
+        &format!("CREATE TABLE {ro_table} (id int);"),
+    );
+    assert!(import_error(&ro).contains("read-only"));
+    assert_eq!(
+        scalar(
+            &mut plugin,
+            &params,
+            &format!("SELECT to_regclass('public.{ro_table}') IS NOT NULL")
+        ),
+        false
+    );
+}
+
+#[test]
+fn import_database_sql_surfaces_an_unterminated_construct_and_imports_nothing() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_unterm_{}", uuid::Uuid::new_v4().simple());
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        &format!("CREATE TABLE {t} (id int);\nSELECT 'oops;\n"),
+    );
+    let error = import_error(&response);
+    assert!(
+        error.contains("Unterminated string literal starting at line 2"),
+        "{error}"
+    );
+    let exists = scalar(
+        &mut plugin,
+        &params,
+        &format!("SELECT to_regclass('public.{t}') IS NOT NULL"),
+    );
+    assert_eq!(exists, false);
+}
+
+#[test]
+fn import_database_sql_handles_a_large_file_in_one_transaction() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_big_{}", uuid::Uuid::new_v4().simple());
+    let mut sql = format!("CREATE TABLE {t} (id int, pad text);\n");
+    for i in 0..20_000 {
+        sql.push_str(&format!(
+            "INSERT INTO {t} VALUES ({i}, '{}');\n",
+            "x".repeat(50)
+        ));
+    }
+    let response = import_sql(&mut plugin, &params, &sql);
+    assert_eq!(response["result"]["statements"], 20_001, "{response}");
+    assert_eq!(
+        scalar(&mut plugin, &params, &format!("SELECT count(*) FROM {t}")),
+        20_000
+    );
+    drop_tables(&mut plugin, &params, &[&t]);
+}
+
+#[test]
+fn import_database_sql_is_cancellable_and_rolls_back_what_ran_before_the_cancel() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_cancel_{}", uuid::Uuid::new_v4().simple());
+    let path = write_sql_file(&format!(
+        "CREATE TABLE {t} (id int);\nINSERT INTO {t} VALUES (1);\nSELECT pg_sleep(30);\nINSERT INTO {t} VALUES (2);\n"
+    ));
+
+    let import_id = plugin.next_id;
+    plugin.next_id += 1;
+    let mut line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0",
+        "method": "import_database_sql",
+        "params": {"params": params, "file_path": path, "create_database": false},
+        "id": import_id,
+    }))
+    .unwrap();
+    line.push('\n');
+    plugin
+        .stdin
+        .write_all(line.as_bytes())
+        .expect("write import");
+    plugin.stdin.flush().expect("flush import");
+
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let mut cancel = serde_json::to_string(
+        &json!({"jsonrpc": "2.0", "method": "cancel", "params": {"id": import_id}}),
+    )
+    .unwrap();
+    cancel.push('\n');
+    let started = std::time::Instant::now();
+    plugin
+        .stdin
+        .write_all(cancel.as_bytes())
+        .expect("write cancel");
+    plugin.stdin.flush().expect("flush cancel");
+
+    let mut response_line = String::new();
+    plugin
+        .stdout
+        .read_line(&mut response_line)
+        .expect("read import response");
+    let response: Value = serde_json::from_str(response_line.trim()).expect("parse response");
+    let _ = std::fs::remove_file(path);
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "cancel did not interrupt the import promptly"
+    );
+    assert_eq!(response["id"].as_u64(), Some(import_id));
+    let error = import_error(&response);
+    assert!(error.contains("Error at statement 3"), "{error}");
+    assert!(error.contains("canceling statement"), "{error}");
+    let exists = scalar(
+        &mut plugin,
+        &params,
+        &format!("SELECT to_regclass('public.{t}') IS NOT NULL"),
+    );
+    assert_eq!(
+        exists, false,
+        "a cancelled import must leave nothing behind"
+    );
+}
+
+#[test]
+fn import_database_sql_keeps_a_commit_after_a_function_with_a_begin_named_parameter_out_of_the_function(
+) {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_beginname_{}", uuid::Uuid::new_v4().simple());
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        &format!(
+            "CREATE TABLE {t} (id int PRIMARY KEY);\n\
+             CREATE FUNCTION {t}_f(begin date) RETURNS int LANGUAGE sql AS 'select 1';\n\
+             INSERT INTO {t} VALUES (1);\nCOMMIT;\nINSERT INTO {t} VALUES (1);\n"
+        ),
+    );
+    assert!(
+        import_error(&response).contains("statement 5"),
+        "{response}"
+    );
+    let exists = scalar(
+        &mut plugin,
+        &params,
+        &format!("SELECT to_regclass('public.{t}') IS NOT NULL"),
+    );
+    assert_eq!(
+        exists, false,
+        "the COMMIT must not have made the first half durable"
+    );
+}
+
+#[test]
+fn import_database_sql_runs_exactly_one_command_per_statement() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_onecmd_{}", uuid::Uuid::new_v4().simple());
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        &format!("CREATE TABLE {t} (id int);\nINSERT INTO {t} VALUES (1);\nDO $$ BEGIN INSERT INTO {t} VALUES (2); END $$;\n"),
+    );
+    assert_eq!(response["result"]["statements"], 3, "{response}");
+    assert_eq!(
+        scalar(&mut plugin, &params, &format!("SELECT count(*) FROM {t}")),
+        2
+    );
+    drop_tables(&mut plugin, &params, &[&t]);
+}
+
+#[test]
+fn import_database_sql_cancel_between_many_small_statements_still_stops_and_rolls_back() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let t = format!("imp_cancel_many_{}", uuid::Uuid::new_v4().simple());
+    let mut sql = format!("CREATE TABLE {t} (id int);\n");
+    for i in 0..400_000 {
+        sql.push_str(&format!("INSERT INTO {t} VALUES ({i});\n"));
+    }
+    let path = write_sql_file(&sql);
+    let import_id = plugin.next_id;
+    plugin.next_id += 1;
+    let mut line = serde_json::to_string(&json!({
+        "jsonrpc": "2.0", "method": "import_database_sql",
+        "params": {"params": params, "file_path": path}, "id": import_id,
+    }))
+    .unwrap();
+    line.push('\n');
+    plugin
+        .stdin
+        .write_all(line.as_bytes())
+        .expect("write import");
+    plugin.stdin.flush().expect("flush import");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let mut cancel = serde_json::to_string(
+        &json!({"jsonrpc": "2.0", "method": "cancel", "params": {"id": import_id}}),
+    )
+    .unwrap();
+    cancel.push('\n');
+    let started = std::time::Instant::now();
+    plugin
+        .stdin
+        .write_all(cancel.as_bytes())
+        .expect("write cancel");
+    plugin.stdin.flush().expect("flush cancel");
+    let mut response_line = String::new();
+    plugin
+        .stdout
+        .read_line(&mut response_line)
+        .expect("read import response");
+    let _ = std::fs::remove_file(path);
+    let response: Value = serde_json::from_str(response_line.trim()).expect("parse response");
+    assert!(
+        started.elapsed().as_secs() < 10,
+        "the cancel was lost: the import ran to the end"
+    );
+    let error = import_error(&response);
+    assert!(error.contains("cancel"), "{error}");
+    let exists = scalar(
+        &mut plugin,
+        &params,
+        &format!("SELECT to_regclass('public.{t}') IS NOT NULL"),
+    );
+    assert_eq!(
+        exists, false,
+        "a cancelled import must leave nothing behind"
+    );
+}
+
+/// Needs `PG_PLUGIN_TEST_POOLER_PORT` to point at a transaction-mode PgBouncer
+/// in front of the test database. CI has none, so these are `#[ignore]`d there
+/// (and reported as ignored, not passed); the same guards run in CI through
+/// `client_live_tests::import_*`.
+#[test]
+#[ignore = "needs a transaction-mode PgBouncer: set PG_PLUGIN_TEST_POOLER_PORT and run with --ignored"]
+fn import_database_sql_does_not_leak_session_settings_through_a_transaction_pooler() {
+    let port = std::env::var("PG_PLUGIN_TEST_POOLER_PORT")
+        .expect("PG_PLUGIN_TEST_POOLER_PORT must point at a transaction-mode PgBouncer");
+    let mut plugin = Plugin::spawn();
+    let mut params = conn_params();
+    params["port"] = json!(port
+        .parse::<u16>()
+        .expect("PG_PLUGIN_TEST_POOLER_PORT must be a port"));
+    params["pooler_mode"] = json!("transaction");
+    let before = scalar(&mut plugin, &params, "SHOW search_path");
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        "SELECT pg_catalog.set_config('search_path', '', false);\nSET check_function_bodies = false;\nSET work_mem = '77MB';\n",
+    );
+    assert_eq!(response["result"]["statements"], 3, "{response}");
+    for _ in 0..6 {
+        assert_eq!(scalar(&mut plugin, &params, "SHOW search_path"), before);
+        assert_eq!(
+            scalar(&mut plugin, &params, "SHOW check_function_bodies"),
+            "on"
+        );
+        assert_ne!(scalar(&mut plugin, &params, "SHOW work_mem"), "77MB");
+    }
+}
+
+#[test]
+#[ignore = "needs a transaction-mode PgBouncer: set PG_PLUGIN_TEST_POOLER_PORT and run with --ignored"]
+fn import_database_sql_does_not_leak_a_set_role_through_a_transaction_pooler() {
+    let port = std::env::var("PG_PLUGIN_TEST_POOLER_PORT")
+        .expect("PG_PLUGIN_TEST_POOLER_PORT must point at a transaction-mode PgBouncer");
+    let mut plugin = Plugin::spawn();
+    let direct = conn_params();
+    let role = format!("imp_role_{}", uuid::Uuid::new_v4().simple());
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": direct, "query": format!("CREATE ROLE \"{role}\" NOLOGIN")}),
+    );
+    let mut params = direct.clone();
+    params["port"] = json!(port
+        .parse::<u16>()
+        .expect("PG_PLUGIN_TEST_POOLER_PORT must be a port"));
+    params["pooler_mode"] = json!("transaction");
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        &format!(
+            "SET ROLE \"{role}\";\nSET SESSION AUTHORIZATION DEFAULT;\nSET ROLE \"{role}\";\n"
+        ),
+    );
+    let leaked: Vec<Value> = (0..6)
+        .map(|_| scalar(&mut plugin, &params, "SELECT current_user"))
+        .collect();
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": direct, "query": format!("DROP ROLE \"{role}\"")}),
+    );
+    assert_eq!(response["result"]["statements"], 3, "{response}");
+    assert!(
+        leaked.iter().all(|u| u == "postgres"),
+        "SET ROLE leaked to later pooled clients: {leaked:?}"
+    );
+}
+
+#[test]
+fn import_database_sql_reads_plain_strings_literally_even_when_the_session_default_is_off() {
+    let mut plugin = Plugin::spawn();
+    let mut params = conn_params();
+    params["startup_script"] = json!("SET standard_conforming_strings = off");
+    let t = format!("imp_scs_{}", uuid::Uuid::new_v4().simple());
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        &format!("CREATE TABLE {t} (v text);\nINSERT INTO {t} VALUES ('a\\');\nINSERT INTO {t} VALUES ('b');\n"),
+    );
+    assert_eq!(response["result"]["statements"], 3, "{response}");
+    let direct = conn_params();
+    assert_eq!(
+        scalar(
+            &mut plugin,
+            &direct,
+            &format!("SELECT v FROM {t} WHERE v LIKE 'a%'")
+        ),
+        "a\\"
+    );
+    drop_tables(&mut plugin, &direct, &[&t]);
+}
+
+#[test]
+fn import_database_sql_lands_in_the_browsed_database_not_the_one_in_a_legacy_connection_string() {
+    let mut plugin = Plugin::spawn();
+    let admin = conn_params();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let (uri_db, picked_db) = (format!("imp_uri_{suffix}"), format!("imp_picked_{suffix}"));
+    for name in [&uri_db, &picked_db] {
+        plugin.call_ok(
+            "execute_query",
+            json!({"params": admin, "query": format!("CREATE DATABASE \"{name}\"")}),
+        );
+    }
+    let mut params = admin.clone();
+    params["database"] = json!(picked_db);
+    params["connection_string"] = json!(format!(
+        "postgres://{}:{}@{}:{}/{}",
+        admin["username"].as_str().unwrap(),
+        admin["password"].as_str().unwrap(),
+        admin["host"].as_str().unwrap(),
+        admin["port"],
+        uri_db
+    ));
+    let response = import_sql(
+        &mut plugin,
+        &params,
+        "CREATE TABLE where_am_i (db text);\nINSERT INTO where_am_i VALUES (current_database());\n",
+    );
+    let in_picked = {
+        let mut p = admin.clone();
+        p["database"] = json!(picked_db);
+        plugin.call(
+            "execute_query",
+            json!({"params": p, "query": "SELECT db FROM where_am_i"}),
+        )
+    };
+    let in_uri = {
+        let mut p = admin.clone();
+        p["database"] = json!(uri_db);
+        plugin.call(
+            "execute_query",
+            json!({"params": p, "query": "SELECT to_regclass('public.where_am_i') IS NOT NULL"}),
+        )
+    };
+    for name in [&uri_db, &picked_db] {
+        plugin.call_ok(
+            "execute_query",
+            json!({"params": admin, "query": format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)")}),
+        );
+    }
+    assert_eq!(response["result"]["statements"], 2, "{response}");
+    assert_eq!(in_picked["result"]["rows"][0][0], picked_db, "{in_picked}");
+    assert_eq!(
+        in_uri["result"]["rows"][0][0], false,
+        "the import also created the table in the URI's database: {in_uri}"
+    );
+}
+
+#[test]
+fn user_management_round_trip_through_plugin() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let db = params["database"]
+        .as_str()
+        .expect("database param must be a string")
+        .to_string();
+    let role = "live_um_role_1681";
+    let table = "live_um_table_1681";
+
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\"")}),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("DROP OWNED BY \"{role}\""),
+        }),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP ROLE IF EXISTS \"{role}\"")}),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("CREATE TABLE public.\"{table}\" (id int)"),
+        }),
+    );
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let catalog = plugin.call_ok("get_db_privilege_catalog", json!({}));
+        assert_eq!(catalog["supports_host"], false);
+        assert!(catalog["global"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "CREATEDB"));
+        assert!(catalog["schema"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "USAGE"));
+        assert!(catalog["table"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "SELECT"));
+
+        plugin.call_ok(
+            "create_db_user",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "password": "initial_pw_1681!",
+                "login": true,
+            }),
+        );
+
+        let users = plugin.call_ok("get_db_users", json!({"params": params}));
+        let users_arr = users.as_array().unwrap();
+        assert!(
+            !users_arr
+                .iter()
+                .any(|u| u["user"].as_str().is_some_and(|s| s.starts_with("pg_"))),
+            "built-in pg_* roles must be filtered from get_db_users"
+        );
+        let created = users_arr
+            .iter()
+            .find(|u| u["user"] == role)
+            .expect("created role must be listed by get_db_users");
+        assert_eq!(created["host"], "");
+        assert_eq!(created["locked"], false);
+        assert_eq!(created["can_login"], true);
+
+        plugin.call_ok(
+            "set_db_user_password",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "password": "rotated_pw_1681!",
+            }),
+        );
+
+        // Global role attributes
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": null,
+                "schema": null,
+                "table": null,
+                "privileges": ["CREATEDB"],
+                "grant": true,
+            }),
+        );
+
+        // Database-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": db,
+                "schema": null,
+                "table": null,
+                "privileges": ["CONNECT"],
+                "grant": true,
+            }),
+        );
+
+        // Schema-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": null,
+                "schema": "public",
+                "table": null,
+                "privileges": ["USAGE"],
+                "grant": true,
+            }),
+        );
+
+        // Table-level grant
+        plugin.call_ok(
+            "apply_db_user_privileges",
+            json!({
+                "params": params,
+                "user": role,
+                "host": "",
+                "database": null,
+                "schema": "public",
+                "table": table,
+                "privileges": ["SELECT", "INSERT"],
+                "grant": true,
+            }),
+        );
+
+        let privs = plugin.call_ok(
+            "get_db_user_privileges",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+        let sets = privs.as_array().unwrap();
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"].is_null()
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "CREATEDB")
+            }),
+            "expected global CREATEDB in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"] == db
+                    && s["schema"].is_null()
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "CONNECT")
+            }),
+            "expected database CONNECT in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"] == "public"
+                    && s["table"].is_null()
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "USAGE")
+            }),
+            "expected schema USAGE in {sets:?}"
+        );
+        assert!(
+            sets.iter().any(|s| {
+                s["database"].is_null()
+                    && s["schema"] == "public"
+                    && s["table"] == table
+                    && s["privileges"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|p| p == "SELECT")
+            }),
+            "expected table SELECT in {sets:?}"
+        );
+
+        let raw_grants = plugin.call_ok(
+            "get_db_user_grants",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+        assert!(!raw_grants.as_array().unwrap().is_empty());
+
+        // Revoke table, schema, database grants before DROP ROLE
+        for (grant_db, schema, tbl, priv_list) in [
+            (None, Some("public"), Some(table), vec!["SELECT", "INSERT"]),
+            (None, Some("public"), None, vec!["USAGE"]),
+            (Some(db.as_str()), None, None, vec!["CONNECT"]),
+        ] {
+            plugin.call_ok(
+                "apply_db_user_privileges",
+                json!({
+                    "params": params,
+                    "user": role,
+                    "host": "",
+                    "database": grant_db,
+                    "schema": schema,
+                    "table": tbl,
+                    "privileges": priv_list,
+                    "grant": false,
+                }),
+            );
+        }
+
+        plugin.call_ok(
+            "drop_db_user",
+            json!({"params": params, "user": role, "host": ""}),
+        );
+
+        let users_after = plugin.call_ok("get_db_users", json!({"params": params}));
+        assert!(
+            !users_after
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|u| u["user"] == role),
+            "dropped role must disappear from get_db_users"
+        );
+    }));
+
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\"")}),
+    );
+    let _ = plugin.call(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP ROLE IF EXISTS \"{role}\"")}),
+    );
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn execute_query_reports_where_each_result_column_comes_from() {
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let customers = format!("cs_customers_{id}");
+    let orders = format!("cs_orders_{id}");
+    let view = format!("cs_view_{id}");
+    let session = format!("col-src-{id}");
+    let run = |plugin: &mut Plugin, query: &str, extra: Value| {
+        let mut request = json!({"params": params, "query": query});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().cloned().unwrap_or_default());
+        plugin.call_ok("execute_query", request)
+    };
+    for setup in [
+        format!("CREATE TABLE public.\"{customers}\" (id int PRIMARY KEY, name text)"),
+        format!(
+            "CREATE TABLE public.\"{orders}\" \
+             (id int PRIMARY KEY, customer_id int, parent_id int, total int)"
+        ),
+        format!("CREATE VIEW public.\"{view}\" AS SELECT id, name FROM public.\"{customers}\""),
+        format!("INSERT INTO public.\"{customers}\" VALUES (1, 'ann')"),
+        format!("INSERT INTO public.\"{orders}\" VALUES (10, 1, NULL, 5), (11, 1, 10, 7)"),
+    ] {
+        run(&mut plugin, &setup, json!({}));
+    }
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let src = |table: &str, column: &str| json!({"schema": "public", "table": table, "column": column});
+
+        // A join with a label alias, a computed column and a table alias.
+        let join = format!(
+            "SELECT o.id AS order_id, c.name, o.total + 1 AS bumped \
+             FROM public.\"{orders}\" o JOIN public.\"{customers}\" c ON c.id = o.customer_id \
+             ORDER BY o.id"
+        );
+        let result = run(&mut plugin, &join, json!({}));
+        assert_eq!(
+            result["column_sources"],
+            json!([src(&orders, "id"), src(&customers, "name"), null]),
+            "the original column name is reported, not the label; an expression is null"
+        );
+        assert_eq!(result["columns"].as_array().unwrap().len(), 3);
+
+        // The same query as a paginated page (the SQL is wrapped in a subquery).
+        let paged = run(&mut plugin, &join, json!({"limit": 1, "page": 1}));
+        assert_eq!(
+            paged["column_sources"], result["column_sources"],
+            "paginated"
+        );
+
+        // With a schema set (the search path travels with the query).
+        let scoped = run(&mut plugin, &join, json!({"schema": "public"}));
+        assert_eq!(scoped["column_sources"], result["column_sources"], "schema");
+
+        // A self-join: both instances map to the same table.
+        let self_join = format!(
+            "SELECT p.id, c.id AS child_id FROM public.\"{orders}\" p \
+             JOIN public.\"{orders}\" c ON c.parent_id = p.id"
+        );
+        let result = run(&mut plugin, &self_join, json!({}));
+        assert_eq!(
+            result["column_sources"],
+            json!([src(&orders, "id"), src(&orders, "id")])
+        );
+
+        // A result without rows still reports the origins.
+        let empty = run(
+            &mut plugin,
+            &format!("SELECT id, name FROM public.\"{customers}\" WHERE false"),
+            json!({}),
+        );
+        assert_eq!(empty["rows"], json!([]));
+        assert_eq!(
+            empty["column_sources"],
+            json!([src(&customers, "id"), src(&customers, "name")])
+        );
+
+        // A view is reported as the table of its columns (the host decides
+        // what is editable from there).
+        let from_view = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{view}\""),
+            json!({}),
+        );
+        assert_eq!(from_view["column_sources"], json!([src(&view, "id")]));
+
+        // No table column at all: the field is left out.
+        let literal = run(&mut plugin, "SELECT 1 AS one, now() AS at", json!({}));
+        assert!(literal.get("column_sources").is_none(), "{literal}");
+
+        // A statement that writes is not looked up.
+        let write = run(
+            &mut plugin,
+            &format!("UPDATE public.\"{orders}\" SET total = total RETURNING id"),
+            json!({}),
+        );
+        assert!(write.get("column_sources").is_none(), "{write}");
+
+        // Nor is one that returns a result set, whether its columns come from a
+        // row or, without one, from the statement description.
+        for (filter, rows) in [("id = 10", json!([[10]])), ("false", json!([]))] {
+            let write = run(
+                &mut plugin,
+                &format!(
+                    "WITH touched AS (UPDATE public.\"{orders}\" SET total = total \
+                     WHERE {filter} RETURNING id) SELECT id FROM touched"
+                ),
+                json!({}),
+            );
+            assert_eq!(write["columns"], json!(["id"]), "{write}");
+            assert_eq!(write["rows"], rows, "{write}");
+            assert!(write.get("column_sources").is_none(), "{write}");
+        }
+
+        // Neither is a query inside the caller's own transaction. A session
+        // reply wraps the query result, next to the transaction state.
+        let session_params = json!({"session_id": session, "manual_commit": true});
+        run(&mut plugin, "BEGIN", session_params.clone());
+        let in_txn = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{customers}\""),
+            session_params.clone(),
+        );
+        assert_eq!(in_txn["in_transaction"], json!(true));
+        assert_eq!(in_txn["result"]["rows"], json!([[1]]));
+        assert!(in_txn["result"].get("column_sources").is_none(), "{in_txn}");
+        let empty_in_txn = run(
+            &mut plugin,
+            &format!("SELECT id FROM public.\"{customers}\" WHERE false"),
+            session_params,
+        );
+        assert_eq!(empty_in_txn["result"]["columns"], json!(["id"]));
+        assert_eq!(empty_in_txn["result"]["rows"], json!([]));
+        assert!(
+            empty_in_txn["result"].get("column_sources").is_none(),
+            "{empty_in_txn}"
+        );
+    }));
+    // End the session's transaction first: it still holds a lock on the tables.
+    plugin.call(
+        "execute_query",
+        json!({"params": params, "query": "ROLLBACK", "session_id": session, "manual_commit": true}),
+    );
+    plugin.call("release_session", json!({"session_id": session}));
+    for cleanup in [
+        format!("DROP VIEW public.\"{view}\""),
+        format!("DROP TABLE public.\"{orders}\", public.\"{customers}\""),
+    ] {
+        run(&mut plugin, &cleanup, json!({}));
+    }
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+#[test]
+fn server_sessions_and_blocking_chains_work_under_worker_starvation() {
+    use std::collections::{HashMap, HashSet};
+    use std::time::{Duration, Instant};
+
+    let mut plugin = Plugin::spawn();
+    let params = conn_params();
+    let table = format!("live_sessions_{}", uuid::Uuid::new_v4().simple());
+    let holder_session = format!("holder-{}", uuid::Uuid::new_v4().simple());
+
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("CREATE TABLE public.\"{table}\" (id INT PRIMARY KEY, val INT NOT NULL)"),
+        }),
+    );
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("INSERT INTO public.\"{table}\" (id, val) VALUES (1, 0)"),
+        }),
+    );
+
+    // Open a pinned transaction and take a row lock so subsequent UPDATEs block.
+    let holder_params = json!({"session_id": holder_session, "manual_commit": true});
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": "BEGIN", "session_id": holder_session, "manual_commit": true}),
+    );
+    let pid_reply = plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": "SELECT pg_backend_pid()::text", "session_id": holder_session, "manual_commit": true}),
+    );
+    let holder_pid = pid_reply["result"]["rows"][0][0]
+        .as_str()
+        .expect("holder pg_backend_pid")
+        .to_string();
+    plugin.call_ok(
+        "execute_query",
+        json!({
+            "params": params,
+            "query": format!("SELECT id FROM public.\"{table}\" WHERE id = 1 FOR UPDATE"),
+            "session_id": holder_params["session_id"],
+            "manual_commit": true,
+        }),
+    );
+
+    // Saturate all 4 general-lane workers with blocked UPDATEs on the locked row.
+    let update_sql = format!("UPDATE public.\"{table}\" SET val = val + 1 WHERE id = 1");
+    let mut pending_update_ids: HashSet<u64> = (0..4)
+        .map(|_| {
+            plugin.send(
+                "execute_query",
+                json!({"params": params, "query": update_sql}),
+            )
+        })
+        .collect();
+
+    let mut received: HashMap<u64, Value> = HashMap::new();
+    let read_until =
+        |plugin: &mut Plugin, received: &mut HashMap<u64, Value>, target_id: u64| -> Value {
+            loop {
+                if let Some(resp) = received.remove(&target_id) {
+                    return resp;
+                }
+                let resp = plugin.read();
+                let id = resp
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .expect("response must have numeric id");
+                if id == target_id {
+                    return resp;
+                }
+                received.insert(id, resp);
+            }
+        };
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Wait until all 4 blocked UPDATEs show up as wait edges against holder_pid.
+        // Because list_server_session_waits runs on the lifecycle lane with a
+        // one-shot connection, it answers even while all 4 general workers are stuck.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let waiter_pids: Vec<String> = loop {
+            let req_id = plugin.send("list_server_session_waits", json!({"params": params}));
+            let resp = read_until(&mut plugin, &mut received, req_id);
+            assert!(
+                resp.get("error").is_none(),
+                "list_server_session_waits failed: {resp}"
+            );
+            let result = &resp["result"];
+            assert_eq!(result["status"], json!("available"), "{result}");
+            let waits = result["waits"].as_array().expect("waits array");
+            let has_holder_edge = waits
+                .iter()
+                .any(|w| w["blocking_session_id"] == json!(holder_pid));
+            // PostgreSQL queues row-lock waiters behind each other (w1 -> holder,
+            // w2 -> w1, w3 -> {w1, w2}, ...), so count distinct waiting sessions
+            // and check that the chain leads back to the holder.
+            let waiters: Vec<String> = waits
+                .iter()
+                .filter_map(|w| w["waiting_session_id"].as_str().map(str::to_string))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            if has_holder_edge && waiters.len() >= 4 {
+                break waiters;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for 4 blocked UPDATEs against {holder_pid}; got {waiters:?}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+
+        // list_server_sessions must also respond immediately while all 4 general
+        // workers are blocked.
+        let list_id = plugin.send("list_server_sessions", json!({"params": params}));
+        let list_resp = read_until(&mut plugin, &mut received, list_id);
+        assert!(
+            list_resp.get("error").is_none(),
+            "list_server_sessions failed: {list_resp}"
+        );
+        let sessions = list_resp["result"].as_array().expect("sessions array");
+
+        // The holder is our own pinned session (`is_current: true`) and keeps its
+        // `idle in transaction` query so blockers are inspectable.
+        let holder = sessions
+            .iter()
+            .find(|s| s["id"] == json!(holder_pid))
+            .unwrap_or_else(|| panic!("holder session {holder_pid} missing from {sessions:?}"));
+        assert_eq!(holder["is_current"], json!(true), "{holder}");
+        assert!(
+            holder["state"]
+                .as_str()
+                .is_some_and(|st| st.starts_with("idle in transaction")),
+            "expected idle in transaction state, got {holder}"
+        );
+        assert!(
+            holder["query"]
+                .as_str()
+                .is_some_and(|q| q.contains("FOR UPDATE")),
+            "expected holder query to be preserved, got {holder}"
+        );
+
+        // Any plain idle session must report command = "idle" and query = null so
+        // the host's "Active only" filter excludes it.
+        for session in sessions {
+            if let Some(st) = session["state"].as_str() {
+                if st == "idle" || st.starts_with("idle (") {
+                    assert_eq!(session["command"], json!("idle"), "{session}");
+                    assert!(session["query"].is_null(), "{session}");
+                }
+            }
+        }
+
+        // Cancel one blocked waiter while the other 3 remain blocked.
+        let cancel_id = plugin.send(
+            "cancel_server_session",
+            json!({"params": params, "session_id": waiter_pids[0]}),
+        );
+        let cancel_resp = read_until(&mut plugin, &mut received, cancel_id);
+        assert!(
+            cancel_resp.get("error").is_none(),
+            "cancel_server_session failed: {cancel_resp}"
+        );
+    }));
+
+    // Terminate the holder via the lifecycle lane so any remaining blocked UPDATEs
+    // unblock immediately, then drain all 4 UPDATE responses cleanly.
+    let term_id = plugin.send(
+        "terminate_server_session",
+        json!({"params": params, "session_id": holder_pid}),
+    );
+    let _ = read_until(&mut plugin, &mut received, term_id);
+    for update_id in pending_update_ids.drain() {
+        let _ = read_until(&mut plugin, &mut received, update_id);
+    }
+
+    // With the blocked UPDATEs finished, pooled connections are back in the pool
+    // in `idle` state — verify at least one idle session is reported with
+    // command = "idle" and query = null.
+    let idle_check = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let after = plugin.call_ok("list_server_sessions", json!({"params": params}));
+        let idle_sessions: Vec<&Value> = after
+            .as_array()
+            .expect("sessions array")
+            .iter()
+            .filter(|s| {
+                s["state"]
+                    .as_str()
+                    .is_some_and(|st| st == "idle" || st.starts_with("idle ("))
+            })
+            .collect();
+        assert!(
+            !idle_sessions.is_empty(),
+            "expected at least one idle pooled session after updates finished: {after}"
+        );
+        for session in idle_sessions {
+            assert_eq!(session["command"], json!("idle"), "{session}");
+            assert!(session["query"].is_null(), "{session}");
+        }
+    }));
+
+    plugin.call("release_session", json!({"session_id": holder_session}));
+    plugin.call_ok(
+        "execute_query",
+        json!({"params": params, "query": format!("DROP TABLE IF EXISTS public.\"{table}\"")}),
+    );
+    if let Err(panic) = outcome {
+        std::panic::resume_unwind(panic);
+    }
+    if let Err(panic) = idle_check {
+        std::panic::resume_unwind(panic);
+    }
 }
