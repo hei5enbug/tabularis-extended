@@ -1602,3 +1602,36 @@ async fn 없는_연결은_쓰기_결과_불명이_아니라_연결_없음과_입
     }
     assert_eq!(h.state.executions.load(Ordering::SeqCst), before);
 }
+
+#[tokio::test]
+async fn mcp에서_숨긴_연결의_응답은_없는_연결의_응답과_같다() {
+    // given
+    let h = Harness::new().await;
+    crate::persistence::service_write_atomic(
+        &h.directory.0.join("config.json"),
+        &serde_json::to_vec(&json!({"mcpDisabledConnections":[h.id]})).unwrap(),
+    )
+    .unwrap();
+    let tools = [
+        ("query_execute", json!({"text":"select 1"})),
+        ("connection_test", json!({})),
+        ("session_open", json!({"database":"d","mode":"read_only"})),
+    ];
+
+    // when
+    let mut replies = Vec::new();
+    for (tool, arguments) in tools {
+        for id in [h.id.as_str(), "missing"] {
+            let mut arguments = arguments.clone();
+            arguments["connection_id"] = json!(id);
+            let reply = summary(&call(&h, tool, arguments).await).to_string();
+            replies.push(reply.replace(id, "<id>"));
+        }
+    }
+
+    // then
+    for pair in replies.chunks(2) {
+        assert_eq!(pair[0], pair[1]);
+        assert!(pair[0].contains("CONNECTION_NOT_FOUND"), "{}", pair[0]);
+    }
+}

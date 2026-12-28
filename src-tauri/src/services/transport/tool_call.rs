@@ -217,7 +217,7 @@ impl ServiceTransport {
         if arguments.keys().any(|key| !spec.arguments.contains(key)) {
             return Err(failure(ErrorCode::InvalidArgument));
         }
-        if let Err(error) = self.resolve_connection(&mut arguments).await {
+        if let Err(error) = self.resolve_connection(&mut arguments, &caller).await {
             return Ok(present::error_result(error));
         }
         match spec.kind {
@@ -234,8 +234,13 @@ impl ServiceTransport {
     }
 
     /// Replaces the id-or-name a caller gave with the id of the one saved
-    /// connection it names.
-    async fn resolve_connection(&self, arguments: &mut Map<String, Value>) -> ServiceResult<()> {
+    /// connection it names. A connection hidden from the caller matches
+    /// nothing, so the reply is that of a missing one.
+    async fn resolve_connection(
+        &self,
+        arguments: &mut Map<String, Value>,
+        caller: &CallerContext,
+    ) -> ServiceResult<()> {
         let Some(given) = arguments.get("connection_id").and_then(Value::as_str) else {
             return Ok(());
         };
@@ -243,7 +248,12 @@ impl ServiceTransport {
             return Ok(());
         }
         let given = given.to_owned();
-        let mut ids = self.runtime.connections.find_ids(&given).await?;
+        let mut ids = Vec::new();
+        for id in self.runtime.connections.find_ids(&given).await? {
+            if self.is_visible(&id, caller).await {
+                ids.push(id);
+            }
+        }
         let id = match ids.len() {
             0 => return Err(connection_not_found(&given)),
             1 => ids.remove(0),
@@ -251,6 +261,17 @@ impl ServiceTransport {
         };
         arguments.insert("connection_id".into(), Value::String(id));
         Ok(())
+    }
+
+    /// Any other refusal is left to the call itself, which names its reason.
+    async fn is_visible(&self, id: &str, caller: &CallerContext) -> bool {
+        let Ok(connection) = self.runtime.connections.get(id).await else {
+            return true;
+        };
+        !matches!(
+            self.runtime.policy.permission(&connection, caller).await,
+            Err(error) if error.code == ErrorCode::ConnectionNotFound
+        )
     }
 
     fn envelope(

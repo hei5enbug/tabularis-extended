@@ -534,3 +534,72 @@ async fn enabling_the_installed_plugin_lets_the_waiting_connections_move() {
     assert_eq!(outcome, Ok(true), "{outcome:?}");
     assert_eq!(saved_driver(&runtime), "postgresql");
 }
+
+/// Whether starting with one connection on `driver` contacts the registry.
+async fn asks_the_registry(driver: &str, active: Option<Vec<String>>) -> bool {
+    let registry = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    registry.set_nonblocking(true).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_in(dir.path());
+    crate::application::persistence::save_config(
+        &runtime,
+        AppConfig {
+            tabularium_registry_url: Some(format!("http://{}", registry.local_addr().unwrap())),
+            active_external_drivers: active,
+            ..AppConfig::default()
+        },
+    )
+    .unwrap();
+    let mut connection = postgres_connection();
+    connection.params.driver = driver.into();
+    crate::persistence::save_connections_file(
+        &runtime.paths.connections_file(),
+        &crate::models::ConnectionsFile {
+            connections: vec![connection],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plus = crate::driver_remap::POSTGRESQL_PLUS;
+    let plugins = dir.path().join("plugins");
+    install_fake_plugin(&plugins, plus, "1.0.0-rc.18+plus.1");
+    std::fs::write(plugins.join("drivers").join(plus).join("x"), b"").unwrap();
+    assert!(crate::driver_remap::verified_driver_package(&plugins, plus));
+
+    // The registry accepts and never answers, so a request shows as a
+    // connection long before the download would time out.
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        super::force_install::ensure_replacement_plugins(&runtime),
+    )
+    .await;
+    registry.accept().is_ok()
+}
+
+#[tokio::test]
+async fn postgresql_plus가_켜져_있으면_postgres_연결_때문에_공식_플러그인을_받지_않는다() {
+    // given
+    let plus = vec!["postgresql-plus".to_string()];
+
+    // when
+    let implicit = asks_the_registry("postgres", None).await;
+    let explicit = asks_the_registry("postgres", Some(plus)).await;
+
+    // then
+    assert!(!implicit);
+    assert!(!explicit);
+}
+
+#[tokio::test]
+async fn postgresql_plus가_대신할_수_없는_연결은_공식_플러그인을_받는다() {
+    // given
+    let other = vec!["other".to_string()];
+
+    // when
+    let plus_is_off = asks_the_registry("postgres", Some(other)).await;
+    let on_official_id = asks_the_registry("postgresql", None).await;
+
+    // then
+    assert!(plus_is_off);
+    assert!(on_official_id);
+}

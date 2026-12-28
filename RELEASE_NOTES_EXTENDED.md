@@ -65,7 +65,9 @@ plugin when the app or the MCP server starts, and cannot move back:
 | Only the official plugin, `1.0.0-rc.16` or later | `postgresql` |
 | Neither | It waits. The app installs the official plugin from the registry and then moves the connection |
 
-To stop that automatic install, set the environment variable `TABULARIS_DISABLE_PLUGIN_AUTO_INSTALL=1`.
+The environment variable `TABULARIS_DISABLE_PLUGIN_AUTO_INSTALL=1` stops that automatic install in the web server and
+the MCP server. The desktop app ignores it. A connection already on `postgresql` makes the app install the official
+plugin even when PostgreSQL Plus is installed.
 
 ## Team share
 
