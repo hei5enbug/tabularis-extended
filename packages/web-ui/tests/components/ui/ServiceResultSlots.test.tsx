@@ -28,6 +28,7 @@ vi.mock('../../../src/components/ui/SlotAnchor', () => ({
 vi.mock('../../../src/hooks/useDatabase', () => ({
     useDatabase: () => ({connectionDataMap: {}}),
 }));
+vi.mock('../../../src/hooks/useSettings', () => ({useSettings: () => ({settings: {}})}));
 vi.mock('../../../src/hooks/useRowEditor', () => ({
     useRowEditor: ({initialData}: {initialData: Record<string, unknown>}) => ({
         editedData: initialData,

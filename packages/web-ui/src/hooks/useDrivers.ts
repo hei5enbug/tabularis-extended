@@ -43,8 +43,8 @@ const FALLBACK_DRIVERS: PluginManifest[] = [
                 key: 'timezone',
                 label: 'Timezone',
                 type: 'string',
-                default: 'SYSTEM',
-                description: 'Session timezone sent to MySQL after connect.',
+                description:
+                    "Session timezone sent to MySQL after connect. Leave empty to use the server's default.",
             },
         ],
         capabilities: {
@@ -64,6 +64,7 @@ const FALLBACK_DRIVERS: PluginManifest[] = [
             create_foreign_keys: true,
             supports_ssl: true,
             sql_dialect: 'mysql',
+            read_only_queries: true,
         },
     },
     {
@@ -91,6 +92,7 @@ const FALLBACK_DRIVERS: PluginManifest[] = [
             alter_column: false,
             create_foreign_keys: false,
             sql_dialect: 'sqlite',
+            read_only_queries: true,
         },
     },
 ];
@@ -166,7 +168,7 @@ export function useDrivers(): {
     installedPlugins: InstalledPluginInfo[];
     loading: boolean;
     error: string | null;
-    refresh: () => void;
+    refresh: () => Promise<void>;
 } {
     const client = useTabularisClient();
     const driverStore = getDriverStore(client);

@@ -22,8 +22,45 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{config::SslMode as PgSslMode, Config as PgConfig};
 use tokio_postgres_rustls::MakeRustlsConnect;
+
+/// A `MakeTlsConnect` wrapper around `MakeRustlsConnect` that gracefully handles
+/// Unix socket connections (which have no DNS hostname). `tokio_postgres` passes
+/// `hostname.unwrap_or("")` to `make_tls_connect` before entering its SSL-disabled
+/// branch; `MakeRustlsConnect` rejects an empty string as `InvalidDnsNameError`.
+/// For empty hostnames, we supply `"localhost"` so construction succeeds. For TCP
+/// connections, the real hostname is passed through unchanged to preserve chain
+/// and hostname validation.
+#[derive(Clone)]
+pub(crate) struct PostgresTlsConnector {
+    inner: MakeRustlsConnect,
+}
+
+impl PostgresTlsConnector {
+    pub fn new(inner: MakeRustlsConnect) -> Self {
+        Self { inner }
+    }
+}
+
+impl<S> MakeTlsConnect<S> for PostgresTlsConnector
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    type Stream = <MakeRustlsConnect as MakeTlsConnect<S>>::Stream;
+    type TlsConnect = <MakeRustlsConnect as MakeTlsConnect<S>>::TlsConnect;
+    type Error = <MakeRustlsConnect as MakeTlsConnect<S>>::Error;
+
+    fn make_tls_connect(&mut self, hostname: &str) -> Result<Self::TlsConnect, Self::Error> {
+        let host = if hostname.is_empty() {
+            "localhost"
+        } else {
+            hostname
+        };
+        <MakeRustlsConnect as MakeTlsConnect<S>>::make_tls_connect(&mut self.inner, host)
+    }
+}
 
 /// Walks `Error::source()` to surface the real cause, which `tokio_postgres`
 /// hides behind a generic "error performing TLS handshake".
@@ -54,7 +91,6 @@ static POSTGRES_POOLS: Lazy<PgPoolMap> = Lazy::new(|| Arc::new(RwLock::new(HashM
 static SQLITE_POOLS: Lazy<PoolMap<Sqlite>> = Lazy::new(|| Arc::new(RwLock::new(HashMap::new())));
 
 const DEFAULT_MYSQL_CONNECT_TIMEOUT_MS: u64 = 60_000;
-const DEFAULT_MYSQL_TIMEZONE: &str = "SYSTEM";
 pub(crate) const DEFAULT_POSTGRES_POOL_MAX_SIZE: usize = 10;
 const MAX_POSTGRES_POOL_MAX_SIZE: usize = 64;
 
@@ -75,11 +111,14 @@ fn mysql_setting_value(key: &str) -> Option<serde_json::Value> {
         .and_then(|plugin| plugin.settings.get(key).cloned())
 }
 
-fn mysql_string_setting(key: &str, default: &str) -> String {
-    mysql_setting_value(key)
+/// The session time zone the user set for MySQL, or `None` to send none and
+/// keep the server's default. Not every server that speaks the MySQL protocol
+/// accepts every value (Apache Doris rejects `SYSTEM`), so nothing is sent
+/// unless the user asked for it.
+pub(crate) fn mysql_timezone_setting() -> Option<String> {
+    mysql_setting_value("timezone")
         .and_then(|value| value.as_str().map(ToOwned::to_owned))
         .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| default.to_string())
 }
 
 fn mysql_numeric_setting(key: &str, default: u64) -> u64 {
@@ -314,11 +353,20 @@ pub(crate) fn build_connection_key(
         // targets behind a single host:port and pick the backend from the
         // username, so without it two different targets would share one pool and
         // serve each other's databases.
+        // A local socket replaces host:port as the endpoint, so it must key the
+        // pool the same way host:port does.
+        let endpoint = match params.local_unix_socket_path() {
+            Some(socket) => format!("socket:{socket}"),
+            None => format!(
+                "{}:{}",
+                params.host.as_deref().unwrap_or("localhost"),
+                params.port.unwrap_or(0)
+            ),
+        };
         format!(
-            "{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}",
             params.driver,
-            params.host.as_deref().unwrap_or("localhost"),
-            params.port.unwrap_or(0),
+            endpoint,
             params.username.as_deref().unwrap_or(""),
             params.database
         )
@@ -328,6 +376,14 @@ pub(crate) fn build_connection_key(
         format!("{base_key}:{tls_key}")
     } else {
         base_key
+    };
+
+    // A protected connection must never borrow an ordinary physical session.
+    // Writable connections retain their existing keys.
+    let key = if params.read_only {
+        format!("read_only:{key}")
+    } else {
+        key
     };
 
     // Fold the startup script into the key so editing it forces a fresh pool
@@ -361,7 +417,25 @@ pub(crate) fn build_mysql_options(
     let host = params.host.as_deref().unwrap_or("localhost");
     let port = params.port.unwrap_or(3306);
     let database = override_db.unwrap_or_else(|| params.database.primary());
-    let timezone = mysql_string_setting("timezone", DEFAULT_MYSQL_TIMEZONE);
+    let timezone = mysql_timezone_setting();
+    // A local Unix socket replaces host:port (`None` while a tunnel is enabled:
+    // the tunnel owns the route then, see `local_unix_socket_path`).
+    let local_socket = params.local_unix_socket_path();
+
+    if local_socket.is_some() {
+        if cfg!(windows) {
+            return Err("Unix socket connections are not supported on Windows. \
+                 Connect with host and port instead."
+                .to_string());
+        }
+        if params.use_iam_auth.unwrap_or(false) {
+            return Err(
+                "AWS IAM authentication requires a TLS connection to RDS and \
+                 cannot be used over a Unix socket."
+                    .to_string(),
+            );
+        }
+    }
 
     // ssl_mode: user-selected, with auto-escalation to VerifyCa when an ssl_ca
     // is supplied under Required/Preferred. sqlx-mysql only forwards the CA
@@ -375,8 +449,14 @@ pub(crate) fn build_mysql_options(
     // Unset keeps the historical default (`required`): encrypted, certificate
     // not verified. An unrecognised value is an error — it must not silently
     // fall back to that default.
-    let mut ssl_mode =
-        parse_mysql_ssl_mode(non_empty_ssl_mode(params.ssl_mode.as_deref()).unwrap_or("required"))?;
+    // TLS cannot be negotiated over a local Unix socket (and the traffic never
+    // leaves the machine): the TCP default `required` would fail the handshake
+    // there, so a socket connection forces it off and ignores the SSL files.
+    let mut ssl_mode = if local_socket.is_some() {
+        MySqlSslMode::Disabled
+    } else {
+        parse_mysql_ssl_mode(non_empty_ssl_mode(params.ssl_mode.as_deref()).unwrap_or("required"))?
+    };
     // Auto-escalate Required/Preferred + ssl_ca to VerifyCa only for IAM
     // connections. For IAM the chain must be validated because the
     // pre-signed RDS auth token only travels safely over a verified
@@ -427,9 +507,10 @@ pub(crate) fn build_mysql_options(
     }
 
     log::info!(
-        "build_mysql_options: driver=mysql host={host} port={port} \
+        "build_mysql_options: driver=mysql host={host} port={port} socket={:?} \
          ssl_mode_param={:?} ssl_ca_present={} effective_ssl_mode={:?} \
          iam_auth={} password_len={}",
+        local_socket,
         params.ssl_mode,
         has_user_ca,
         ssl_mode,
@@ -437,9 +518,11 @@ pub(crate) fn build_mysql_options(
         password.len(),
     );
 
-    let mut options = MySqlConnectOptions::new()
-        .host(host)
-        .port(port)
+    let options = match local_socket {
+        Some(socket) => MySqlConnectOptions::new().socket(socket),
+        None => MySqlConnectOptions::new().host(host).port(port),
+    };
+    let mut options = options
         .username(username)
         .timezone(timezone)
         .ssl_mode(ssl_mode);
@@ -458,26 +541,31 @@ pub(crate) fn build_mysql_options(
         options = options.password(password);
     }
 
-    if let Some(ca) = &params.ssl_ca {
-        options = options.ssl_ca(ca);
-    }
-    if let Some(cert) = &params.ssl_cert {
-        options = options.ssl_client_cert(cert);
-    }
-    if let Some(key) = &params.ssl_key {
-        options = options.ssl_client_key(key);
+    if local_socket.is_none() {
+        if let Some(ca) = &params.ssl_ca {
+            options = options.ssl_ca(ca);
+        }
+        if let Some(cert) = &params.ssl_cert {
+            options = options.ssl_client_cert(cert);
+        }
+        if let Some(key) = &params.ssl_key {
+            options = options.ssl_client_key(key);
+        }
     }
 
     // Optionally enable the mysql_clear_password (cleartext) auth plugin, used by
     // bastions like Warpgate. Cleartext credentials must never be sent over an
     // unencrypted link, so require a TLS mode that actually guarantees
     // encryption. `Preferred` only attempts TLS and silently falls back to
-    // plaintext, so it is rejected alongside `Disabled`.
+    // plaintext, so it is rejected alongside `Disabled`. A local Unix socket is
+    // exempt: its traffic never crosses a network link.
     if params.enable_cleartext_plugin.unwrap_or(false) {
-        if !matches!(
-            ssl_mode,
-            MySqlSslMode::Required | MySqlSslMode::VerifyCa | MySqlSslMode::VerifyIdentity
-        ) {
+        if local_socket.is_none()
+            && !matches!(
+                ssl_mode,
+                MySqlSslMode::Required | MySqlSslMode::VerifyCa | MySqlSslMode::VerifyIdentity
+            )
+        {
             return Err(
                 "Cleartext password plugin requires an enforced TLS/SSL mode \
                 (Required, Verify CA, or Verify Identity). Preferred is not enough \
@@ -519,6 +607,7 @@ async fn build_and_connect_mysql_pool(
     script: Option<&str>,
 ) -> Result<Pool<MySql>, String> {
     let options = build_mysql_options(params, override_db)?;
+    let script = if params.read_only { None } else { script };
 
     // Validate the startup script up front so a broken script fails fast with a
     // clearly attributed error (see `run_mysql_startup_script`). This uses the
@@ -535,13 +624,25 @@ async fn build_and_connect_mysql_pool(
             })??;
     }
 
-    let mut pool_options = sqlx::mysql::MySqlPoolOptions::new().max_connections(10);
-    if let Some(script) = script {
-        let script = script.to_owned();
+    let mut pool_options = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(10)
+        // The pool's own test pings every connection it hands out: a round
+        // trip in front of every statement. `mysql_connection_usable` asks
+        // the socket instead, and pings only a connection that sat idle.
+        .test_before_acquire(false)
+        .before_acquire(|conn, meta| Box::pin(mysql_connection_usable(conn, meta.idle_for)));
+    if params.read_only || script.is_some() {
+        let read_only = params.read_only;
+        let script = script.map(str::to_owned);
         pool_options = pool_options.after_connect(move |conn, _meta| {
             let script = script.clone();
             Box::pin(async move {
-                conn.execute(script.as_str()).await?;
+                if read_only {
+                    conn.execute("SET SESSION TRANSACTION READ ONLY").await?;
+                }
+                if let Some(script) = script {
+                    conn.execute(script.as_str()).await?;
+                }
                 Ok(())
             })
         });
@@ -558,6 +659,37 @@ async fn build_and_connect_mysql_pool(
         .map_err(|e| e.to_string())
 }
 
+/// How long a pooled MySQL connection may sit idle and still be handed out
+/// without a ping. A connection the server closed is found without one (see
+/// [`mysql_connection_usable`]); the ping is for the connection that a
+/// firewall or a network change dropped without a word, which takes idle time.
+pub(crate) const MYSQL_PING_AFTER_IDLE: Duration = Duration::from_secs(30);
+
+/// Whether an idle time calls for a ping before the connection is used.
+pub(crate) fn mysql_idle_needs_ping(idle_for: Duration) -> bool {
+    idle_for >= MYSQL_PING_AFTER_IDLE
+}
+
+/// Decides whether the pool may hand out an idle MySQL connection. `false`
+/// has it closed and another one tried; so does a failed ping.
+///
+/// A server that hung up shows on the socket at once, with no round trip.
+/// A connection used in the last [`MYSQL_PING_AFTER_IDLE`] goes out as it
+/// is: the pool pinged it when it came back.
+async fn mysql_connection_usable(
+    conn: &mut sqlx::MySqlConnection,
+    idle_for: Duration,
+) -> Result<bool, sqlx::Error> {
+    use sqlx::Connection as _;
+    if conn.server_hung_up() {
+        return Ok(false);
+    }
+    if mysql_idle_needs_ping(idle_for) {
+        conn.ping().await?;
+    }
+    Ok(true)
+}
+
 /// Whether a connection error means the server refuses sqlx's forced sql_mode
 /// (`PIPES_AS_CONCAT` / `NO_ENGINE_SUBSTITUTION`), as Vitess/PlanetScale do.
 pub(crate) fn is_pipes_as_concat_unsupported(err: &str) -> bool {
@@ -565,16 +697,60 @@ pub(crate) fn is_pipes_as_concat_unsupported(err: &str) -> bool {
     err.contains("pipes_as_concat") || err.contains("no_engine_substitution")
 }
 
+/// Split a user-entered PostgreSQL socket path into what tokio_postgres wants:
+/// the *directory* holding the socket plus the port that names it. Users point
+/// at the socket file (`/var/run/postgresql/.s.PGSQL.5432`), matching the SSH
+/// forward field; a path whose last component is not `.s.PGSQL.<port>` is
+/// taken as the directory itself, paired with `default_port`.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn split_postgres_socket_path(path: &str, default_port: u16) -> (String, u16) {
+    if let Some((dir, file)) = path.rsplit_once('/') {
+        if let Some(port) = file
+            .strip_prefix(".s.PGSQL.")
+            .and_then(|p| p.parse::<u16>().ok())
+        {
+            let dir = if dir.is_empty() { "/" } else { dir };
+            return (dir.to_string(), port);
+        }
+    }
+    (path.to_string(), default_port)
+}
+
 pub(crate) fn build_postgres_configurations(params: &ConnectionParams) -> Result<PgConfig, String> {
     let mut cfg = PgConfig::new();
     cfg.user(params.username.as_deref().unwrap_or_default())
         .password(params.password.as_deref().unwrap_or_default())
-        .port(params.port.unwrap_or(5432))
-        .host(params.host.as_deref().unwrap_or_default())
         .dbname(&format!("{}", params.database));
     if let Some(timeout) = connect_timeout(params) {
         cfg.connect_timeout(timeout);
     }
+    if params.read_only {
+        cfg.options("-c default_transaction_read_only=on");
+    }
+
+    if let Some(socket) = params.local_unix_socket_path() {
+        // tokio_postgres only dials Unix sockets on Unix platforms.
+        #[cfg(unix)]
+        {
+            let (dir, port) = split_postgres_socket_path(socket, params.port.unwrap_or(5432));
+            cfg.host_path(dir).port(port);
+            // TLS cannot be negotiated over a local Unix socket, and the traffic
+            // never leaves the machine: force it off so `prefer`-style defaults
+            // don't stall the handshake.
+            cfg.ssl_mode(PgSslMode::Disable);
+            return Ok(cfg);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            return Err("Unix socket connections are not supported on Windows. \
+                 Connect with host and port instead."
+                .to_string());
+        }
+    }
+
+    cfg.port(params.port.unwrap_or(5432))
+        .host(params.host.as_deref().unwrap_or_default());
 
     // Unset leaves tokio_postgres's default (`Prefer`). A set but unknown
     // mode is a connection error rather than that default.
@@ -622,11 +798,15 @@ pub(crate) fn build_postgres_configurations(params: &ConnectionParams) -> Result
 /// An unrecognised `ssl_mode` is an error. Unset keeps `prefer`.
 pub(crate) fn build_postgres_tls_connector(
     params: &ConnectionParams,
-) -> Result<MakeRustlsConnect, String> {
+) -> Result<PostgresTlsConnector, String> {
     ensure_rustls_crypto_provider();
-    let ssl_mode = parse_postgres_ssl_mode(
-        non_empty_ssl_mode(params.ssl_mode.as_deref()).unwrap_or("prefer"),
-    )?;
+    let ssl_mode = if params.local_unix_socket_path().is_some() {
+        // Match the PostgreSQL config: local sockets do not use TLS, so stale
+        // certificate paths and TLS modes from a TCP connection are inactive.
+        PostgresSslChoice::Disable
+    } else {
+        parse_postgres_ssl_mode(non_empty_ssl_mode(params.ssl_mode.as_deref()).unwrap_or("prefer"))?
+    };
     let user_ca = params.ssl_ca.as_deref().filter(|s| !s.trim().is_empty());
     let user_cert = params.ssl_cert.as_deref().filter(|s| !s.trim().is_empty());
     let user_key = params.ssl_key.as_deref().filter(|s| !s.trim().is_empty());
@@ -710,7 +890,7 @@ pub(crate) fn build_postgres_tls_connector(
         None => builder.with_no_client_auth(),
     };
 
-    Ok(MakeRustlsConnect::new(config))
+    Ok(PostgresTlsConnector::new(MakeRustlsConnect::new(config)))
 }
 
 /// Load client certificate chain and private key from PEM files for mTLS.
@@ -896,13 +1076,22 @@ impl ServerCertVerifier for VerifyCaCertVerifier {
 }
 
 fn build_sqlite_connectoptions(params: &ConnectionParams) -> SqliteConnectOptions {
-    SqliteConnectOptions::new().filename(expand_sqlite_filename(params.database.primary()))
+    let options =
+        SqliteConnectOptions::new().filename(expand_sqlite_filename(params.database.primary()));
+    if params.read_only {
+        options.read_only(true).pragma("query_only", "ON")
+    } else {
+        options
+    }
 }
 
 /// Return the connection's startup script if it is set and not blank.
 /// Whitespace-only scripts are treated as absent so the per-connection
 /// hook is skipped entirely rather than issuing an empty query.
 fn startup_script(params: &ConnectionParams) -> Option<String> {
+    if params.read_only {
+        return None;
+    }
     params
         .startup_script
         .as_ref()
@@ -910,6 +1099,10 @@ fn startup_script(params: &ConnectionParams) -> Option<String> {
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
+
+#[cfg(test)]
+#[path = "pool_manager/read_only_tests.rs"]
+mod read_only_tests;
 
 /// Format a startup-script execution failure so the surfaced error clearly
 /// names the startup script as the cause, instead of reading like a bad host
@@ -976,7 +1169,7 @@ async fn run_sqlite_startup_script(
 /// so side effects are applied only by the per-connection `post_create` hook.
 async fn run_postgres_startup_script(
     cfg: &PgConfig,
-    tls: MakeRustlsConnect,
+    tls: PostgresTlsConnector,
     script: &str,
 ) -> Result<(), String> {
     let (mut client, connection) = cfg.connect(tls).await.map_err(|e| format_error_chain(&e))?;
@@ -1367,7 +1560,7 @@ pub(crate) fn connection_pool_prefix(driver: &str, connection_id: &str) -> Strin
     format!("{driver}:conn:{connection_id}:")
 }
 
-/// Remove and return every map entry whose key starts with `prefix`. The pools
+/// Remove every matching entry, including the isolated `read_only:` namespace. The pools
 /// are collected under a short-lived write lock and closed by the caller after
 /// the lock is released, so closing N pools never blocks other pool access.
 pub(crate) fn remove_pools_with_prefix<P>(
@@ -1376,7 +1569,11 @@ pub(crate) fn remove_pools_with_prefix<P>(
 ) -> Vec<(String, P)> {
     let keys: Vec<String> = pools
         .keys()
-        .filter(|k| k.starts_with(prefix))
+        .filter(|k| {
+            k.strip_prefix("read_only:")
+                .unwrap_or(k)
+                .starts_with(prefix)
+        })
         .cloned()
         .collect();
     keys.into_iter()
@@ -1449,6 +1646,23 @@ pub async fn close_pools_for_connection_id(driver: &str, connection_id: &str) {
         "sqlite" => close_pools_with_prefix(&SQLITE_POOLS, &prefix, "SQLite").await,
         _ => {}
     }
+}
+
+/// Like [`close_pools_for_connection_id`], but waits at most `limit` for the
+/// pools to close. The pools leave the registry at once either way, so a new
+/// pool can be opened for the connection. A pool with a connection still
+/// checked out finishes closing in the background once it is returned.
+/// Returns false when `limit` passed first.
+pub async fn close_pools_for_connection_id_within(
+    driver: &str,
+    connection_id: &str,
+    limit: std::time::Duration,
+) -> bool {
+    let driver = driver.to_string();
+    let connection_id = connection_id.to_string();
+    let close =
+        tokio::spawn(async move { close_pools_for_connection_id(&driver, &connection_id).await });
+    tokio::time::timeout(limit, close).await.is_ok()
 }
 
 /// Close all connection pools (useful on app shutdown)

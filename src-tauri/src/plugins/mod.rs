@@ -6,6 +6,7 @@ pub mod deep_link;
 pub mod driver;
 pub mod driver_listing;
 pub mod extensions;
+pub mod extension_policy;
 pub mod force_install;
 #[cfg(test)]
 mod force_install_tests;

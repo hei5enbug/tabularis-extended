@@ -17,6 +17,8 @@ export interface ParsedConnectionString {
     password?: string;
     /** TLS mode selected through sslmode / ssl-mode in an imported URI. */
     ssl_mode?: string;
+    /** MySQL/MariaDB Unix socket path from a `?socket=` query parameter. */
+    unix_socket_path?: string;
     database: string;
     /** Original connection string, preserved verbatim for URI-passthrough drivers.
      * When set it is authoritative: the decomposed fields above are only there so
@@ -48,6 +50,8 @@ interface ResolvedDriver {
     passthrough: boolean;
     /** The declared example uses a scheme without an authority. */
     opaque: boolean;
+    /** The driver can connect through a Unix socket (`?socket=` import). */
+    unixSocket: boolean;
 }
 
 /**
@@ -61,6 +65,18 @@ function decodeUriPart(value: string): string {
     } catch {
         return value;
     }
+}
+
+/**
+ * The host of a parsed URL as the connection form and the drivers expect it.
+ * WHATWG `URL.hostname` keeps the brackets around an IPv6 literal
+ * (`[::1]`), but the host field holds a bare address and the drivers resolve
+ * the host as given, so `[::1]` would fail to connect.
+ */
+function getUrlHost(url: URL): string | undefined {
+    const host = url.hostname;
+    if (host.startsWith('[') && host.endsWith(']')) return host.slice(1, -1);
+    return host || undefined;
 }
 
 /**
@@ -229,6 +245,7 @@ function buildProtocolRegistry(
             id: driver.id,
             local,
             passthrough: uriPassthroughEnabled(driver.capabilities),
+            unixSocket: driver.capabilities?.unix_socket === true,
             opaque: /^[a-z][a-z\d+.-]*:(?!\/\/)/i.test(
                 (
                     driver.capabilities?.connection_string_example ??
@@ -315,7 +332,7 @@ export function parseConnectionString(
             success: true,
             params: {
                 driver: declaredDriver.id,
-                host: url.hostname || undefined,
+                host: getUrlHost(url),
                 port: url.port ? Number.parseInt(url.port, 10) : undefined,
                 username: url.username ? decodeUriPart(url.username) : undefined,
                 database: decodeUriPart(url.pathname.replace(/^\//, '')),
@@ -369,7 +386,7 @@ export function parseConnectionString(
         };
     }
 
-    const host = url.hostname || undefined;
+    const host = getUrlHost(url);
     const port = url.port ? Number.parseInt(url.port, 10) : undefined;
     // Never combine credentials from the authority and query string: the
     // authority wins, even if its password is empty or missing.
@@ -385,6 +402,11 @@ export function parseConnectionString(
             : undefined
         : url.searchParams.get('password') || undefined;
     const ssl_mode = getSslModeFromUrl(url, protocol);
+    // `mysql://root@localhost/db?socket=/tmp/mysql.sock`: the socket replaces
+    // host:port (the host is kept so the form can switch back).
+    const unix_socket_path = resolved.unixSocket
+        ? url.searchParams.get('socket')?.trim() || undefined
+        : undefined;
 
     let database = url.pathname;
     if (database.startsWith('/')) {
@@ -409,6 +431,7 @@ export function parseConnectionString(
             password,
             database,
             ssl_mode,
+            unix_socket_path,
         },
     };
 }
@@ -424,6 +447,7 @@ export function toConnectionParams(parsed: ParsedConnectionString): Partial<Conn
         username: parsed.username,
         password: parsed.password,
         ssl_mode: parsed.ssl_mode,
+        unix_socket_path: parsed.unix_socket_path,
         database: parsed.database,
         connection_uri: parsed.connection_uri,
     };

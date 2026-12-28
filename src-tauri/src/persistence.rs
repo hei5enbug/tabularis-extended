@@ -11,6 +11,18 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 
+/// Holds the profile lock of the connections file at `path` for the whole
+/// `operation`, so recovery inside it cannot overwrite a concurrent edit. The
+/// lock is not reentrant: use [`read_connections_file`] and
+/// [`write_connections_file`] inside.
+pub(crate) fn with_connections_file_exclusive<R>(
+    path: &Path,
+    operation: impl FnOnce() -> Result<R, String>,
+) -> Result<R, String> {
+    let _lock = connections_lock(path).map_err(legacy_error)?;
+    operation()
+}
+
 const MAX_CONNECTION_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Parses connections file content already read from disk. Supports both
@@ -35,6 +47,7 @@ pub fn parse_connections_file(content: &str) -> Result<ConnectionsFile, String> 
         groups: Vec::new(),
         connections,
         tags: Vec::new(),
+        credential_profiles: Vec::new(),
     })
 }
 
@@ -54,6 +67,26 @@ pub fn load_connections_file(path: &Path) -> Result<ConnectionsFile, String> {
         .map_err(legacy_error)
 }
 
+/// Reads `connections.json` without acquiring the profile lock. Call only
+/// inside [`with_connections_file_exclusive`].
+pub(crate) fn read_connections_file(path: &Path) -> Result<ConnectionsFile, String> {
+    read_connections_locked(path)
+        .map(|(file, _)| file)
+        .map_err(legacy_error)
+}
+
+/// Writes `connections.json` without acquiring the profile lock. Call only
+/// inside [`with_connections_file_exclusive`]. A replacement whose only
+/// failure is the final directory sync has already taken effect and counts as
+/// success.
+pub(crate) fn write_connections_file(path: &Path, file: &ConnectionsFile) -> Result<(), String> {
+    let (current, raw) = read_connections_locked(path).map_err(legacy_error)?;
+    match publish_connections(path, file, &raw, &current) {
+        Err(error) if error.outcome != Outcome::Applied => Err(legacy_error(error)),
+        _ => Ok(()),
+    }
+}
+
 /// Load connections list (raw, no keychain reads) — for listing UI.
 pub fn load_connections(path: &Path) -> Result<Vec<SavedConnection>, String> {
     let file = load_connections_file(path)?;
@@ -69,7 +102,8 @@ pub(crate) fn save_connections_file(path: &Path, file: &ConnectionsFile) -> Resu
     let result = (|| {
         let _lock = connections_lock(path)?;
         let (current, raw) = read_connections_locked(path)?;
-        if current.source_revision != file.source_revision {
+        // A file built in memory has no revision: it seeds the profile.
+        if file.source_revision.is_some() && current.source_revision != file.source_revision {
             return Err(failure(ErrorCode::VersionConflict));
         }
         publish_connections(path, file, &raw, &current)
@@ -366,11 +400,15 @@ fn publish_connections(
     let mut sanitized = file.clone();
     advance_changed_revisions(previous, &mut sanitized);
     for connection in &mut sanitized.connections {
+        connection.params.normalize_saved_approval();
         for key in &connection.plugin_secret_keys {
             connection.params.extra.remove(key);
         }
-        if connection.params.save_in_keychain.unwrap_or(false) {
+        let in_keychain = connection.params.save_in_keychain.unwrap_or(false);
+        if in_keychain || connection.params.credential_profile_id.is_some() {
             connection.params.password = None;
+        }
+        if in_keychain {
             connection.params.ssh_password = None;
         }
     }
@@ -438,6 +476,9 @@ pub fn write_private_file(path: &Path, contents: impl AsRef<[u8]>) -> Result<(),
 /// `save_in_keychain` is cleared so the file is the source of truth and the
 /// save can still succeed.
 pub fn apply_secret_persistence(params: &mut ConnectionParams, keychain_stored: bool) {
+    if params.credential_profile_id.is_some() {
+        params.password = None;
+    }
     if !params.save_in_keychain.unwrap_or(false) {
         return;
     }
@@ -587,3 +628,12 @@ pub fn save_groups(path: &Path, groups: &[ConnectionGroup]) -> Result<(), String
 #[cfg(test)]
 #[path = "persistence/service_platform_tests.rs"]
 mod service_platform_tests;
+
+#[cfg(test)]
+fn atomic_private_write(path: &Path, contents: &[u8]) -> Result<(), String> {
+    service_write_atomic(path, contents).map_err(legacy_error)
+}
+
+#[cfg(test)]
+#[path = "persistence_atomic_tests.rs"]
+mod tests;

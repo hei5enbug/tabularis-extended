@@ -7,9 +7,9 @@ import type {NotebookCellWrapper} from '../../../src/components/notebook/Noteboo
 import type {NotebookToolbar} from '../../../src/components/notebook/NotebookToolbar';
 import type {NotebookState} from '../../../src/types/notebook';
 import type {Tab} from '../../../src/types/editor';
+import {getNotebookState, setNotebookState} from '../../../src/utils/notebookStore';
 
 const state = vi.hoisted(() => ({
-    notebook: {cells: []} as NotebookState,
     call: vi.fn(),
     executeWrite: vi.fn(),
     alert: vi.fn(),
@@ -43,14 +43,10 @@ vi.mock('../../../src/hooks/useQueryGuards', () => ({
 vi.mock('../../../src/hooks/useSqlAutocompleteRegistration', () => ({
     useSqlAutocompleteRegistration: vi.fn(),
 }));
-vi.mock('../../../src/utils/notebookStore', () => ({
-    getNotebookState: () => state.notebook,
-    setNotebookState: (_id: string, value: NotebookState) => {
-        state.notebook = value;
-    },
+vi.mock('../../../src/utils/notebookStore', async (importOriginal) => ({
+    ...(await importOriginal<typeof import('../../../src/utils/notebookStore')>()),
     loadNotebook: vi.fn(),
     setNotebookTitle: vi.fn(),
-    createNotebookFromState: vi.fn(),
 }));
 vi.mock('@tauri-apps/api/core', () => ({invoke: state.invoke, isTauri: () => true}));
 vi.mock('@/hooks/useTabularisClient', () => import('../../support/tauriBackedHooks'));
@@ -135,13 +131,14 @@ const runAll = async () => {
 };
 
 beforeEach(() => {
-    state.notebook = {
+    const notebook: NotebookState = {
         cells: [
             {id: 'first', type: 'sql', content: ' SELECT 1 ', isParallel: true},
             {id: 'second', type: 'sql', content: 'SELECT failed', isParallel: true},
             {id: 'third', type: 'sql', content: 'SELECT never', isParallel: true},
         ],
     };
+    setNotebookState('fixture-notebook', notebook);
     state.call.mockReset().mockImplementation(async (request: ServiceRequest) =>
         (request.input as {text: string}).text === 'SELECT failed'
             ? {
@@ -242,7 +239,7 @@ it('capability 응답 대기 중 연결이 바뀌면 이전 셀 상태와 쿼리
     expect(state.call).not.toHaveBeenCalled();
     expect(state.executeWrite).not.toHaveBeenCalled();
     expect(state.invoke).not.toHaveBeenCalled();
-    expect(state.notebook.cells[0]).not.toHaveProperty('isLoading');
-    expect(state.notebook.cells[0]).not.toHaveProperty('result');
+    expect(getNotebookState('fixture-notebook')!.cells[0]).not.toHaveProperty('isLoading');
+    expect(getNotebookState('fixture-notebook')!.cells[0]).not.toHaveProperty('result');
     expect(screen.getByLabelText('first')).toBeEmptyDOMElement();
 });

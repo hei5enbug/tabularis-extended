@@ -183,6 +183,7 @@ mod tests {
             tag_ids: tag_ids.map(|v| v.iter().map(|s| s.to_string()).collect()),
             environment: None,
             revision: crate::models::INITIAL_REVISION,
+            managed: false,
         }
     }
 
@@ -199,6 +200,7 @@ mod tests {
                     color: "#ff0000".to_string(),
                 })
                 .collect(),
+            ..Default::default()
         }
     }
 

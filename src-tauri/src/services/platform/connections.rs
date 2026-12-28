@@ -155,6 +155,7 @@ impl ProfileConnections {
                 tag_ids: None,
                 environment: None,
                 revision: crate::models::INITIAL_REVISION,
+                managed: false,
             };
             let mut record = serde_json::to_value(&connection)
                 .map_err(|_| failure(ErrorCode::InvalidArgument))?;
@@ -556,6 +557,15 @@ fn write_metadata(record: &mut Value, metadata: &ServiceMetadata) -> ServiceResu
     }
     Ok(())
 }
+/// Params the desktop app or the web server decides and a service caller can
+/// neither read nor set through `settings`.
+const HOST_OWNED_PARAMS: &[&str] = &[
+    "connection_id",
+    "read_only",
+    "mcp_approval_mode",
+    "credential_profile_id",
+];
+
 fn public(
     connection: &LegacyConnection,
     metadata: &ServiceMetadata,
@@ -565,7 +575,9 @@ fn public(
             .map_err(|_| failure(ErrorCode::InvalidArgument))?,
     );
     if let Some(object) = settings.as_object_mut() {
-        object.remove("connection_id");
+        for key in HOST_OWNED_PARAMS {
+            object.remove(*key);
+        }
     }
     Ok(SavedConnection {
         id: connection.id.clone(),
@@ -575,12 +587,22 @@ fn public(
         credential_ref: metadata.credential_ref.clone(),
         version: connection.revision,
         allow_writes: metadata.allow_writes,
+        read_only: connection.params.read_only,
+        approval_mode: connection
+            .params
+            .mcp_approval_mode
+            .flatten()
+            .map(Into::into),
         auth_revision: metadata.auth_revision.clone(),
     })
 }
-/// Settings updates are rebuilt from non-secret input, so every credential and
-/// credential-storage marker of the stored record is carried over unchanged.
+/// Settings updates are rebuilt from non-secret input, so every credential,
+/// credential-storage marker and host policy of the stored record is carried
+/// over unchanged.
 fn carry_protected_params(previous: &ConnectionParams, next: &mut ConnectionParams) {
+    next.read_only = previous.read_only;
+    next.mcp_approval_mode = previous.mcp_approval_mode;
+    next.credential_profile_id = previous.credential_profile_id.clone();
     next.password = previous.password.clone();
     next.save_in_keychain = previous.save_in_keychain;
     next.connection_uri = previous.connection_uri.clone();
@@ -759,6 +781,7 @@ const NONSECRET_PARAMS: &[&str] = &[
     "driver",
     "host",
     "port",
+    "unix_socket_path",
     "username",
     "database",
     "ssl_mode",

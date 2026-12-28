@@ -222,6 +222,16 @@ export function GeneralTab() {
                 </SettingRow>
 
                 <SettingRow
+                    label={t('settings.editorStatementRunButtons')}
+                    description={t('settings.editorStatementRunButtonsDesc')}
+                >
+                    <SettingToggle
+                        checked={settings.editorStatementRunButtons !== false}
+                        onChange={(v) => updateSetting('editorStatementRunButtons', v)}
+                    />
+                </SettingRow>
+
+                <SettingRow
                     label={t('settings.safetyConfirmationDelay')}
                     description={t('settings.safetyConfirmationDelayDesc')}
                 >
@@ -277,6 +287,16 @@ export function GeneralTab() {
                         max={120}
                         suffix={t('settings.seconds')}
                         fallback={DEFAULT_SETTINGS.pingInterval ?? 30}
+                    />
+                </SettingRow>
+
+                <SettingRow
+                    label={t('settings.autoReconnect')}
+                    description={t('settings.autoReconnectDesc')}
+                >
+                    <SettingToggle
+                        checked={settings.autoReconnect === true}
+                        onChange={(v) => updateSetting('autoReconnect', v)}
                     />
                 </SettingRow>
             </SettingSection>

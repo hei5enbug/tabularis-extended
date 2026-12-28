@@ -7,6 +7,7 @@ use super::{
     storage::now_ms,
 };
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -48,7 +49,7 @@ pub struct ChangeAnnotations {
     pub credential_retarget: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ApprovalMode {
     Off,
     WritesOnly,

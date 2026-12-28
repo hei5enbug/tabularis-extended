@@ -1,3 +1,4 @@
+import {SlotAnchor} from '@/components/ui/SlotAnchor';
 import {useState, useEffect, useRef, useCallback, useMemo} from 'react';
 import {copyTextToClipboard} from '@/utils/clipboard';
 import {useNavigate} from 'react-router-dom';
@@ -7,6 +8,7 @@ import {buildDropTableSql} from '@/utils/dropTable';
 import {formatObjectNameForCopy, type ObjectNameCopyFormat} from '@/utils/objectNameCopy';
 import {isPostgresDriver, triggerFunctionName} from '@/utils/triggerSql';
 import {
+    ArrowRightLeft,
     Database,
     Plus,
     FileCode,
@@ -18,6 +20,7 @@ import {
     PlaySquare,
     Hash,
     FileText,
+    NotebookPen,
     Copy,
     ClipboardList,
     Loader2,
@@ -39,6 +42,7 @@ import {
     Clock,
     Clipboard,
     BookOpen,
+    FolderTree,
     UsersRound,
     Folder,
     FolderOpen,
@@ -75,6 +79,7 @@ import type {QueryHistoryEntry} from '@/types/queryHistory';
 import type {NotebookMetadata} from '@/types/notebook';
 import {ContextMenu, type ContextMenuItem} from '@/components/ui/ContextMenu';
 import {SchemaModal} from '@/components/modals/SchemaModal';
+import {SchemaNotesModal} from '@/components/modals/SchemaNotesModal';
 import {CreateTableModal} from '@/components/modals/CreateTableModal';
 import {CreateContainerModal} from '@/components/modals/CreateContainerModal';
 import {QueryModal} from '@/components/modals/QueryModal';
@@ -89,13 +94,19 @@ import {CreateForeignKeyModal} from '@/components/modals/CreateForeignKeyModal';
 import {GenerateSQLModal} from '@/components/modals/GenerateSQLModal';
 import {DumpDatabaseModal} from '@/components/modals/DumpDatabaseModal';
 import {ImportDatabaseModal} from '@/components/modals/ImportDatabaseModal';
+import {TableTransferModal} from '@/components/modals/TableTransferModal';
+import {useTableTransferCapabilities} from '@/hooks/useTableTransferCapabilities';
+import {canTransferFrom} from '@/utils/tableRowTransfer';
 import {ExportTableModal} from '@/components/modals/ExportTableModal';
 import {ImportTableModal} from '@/components/modals/ImportTableModal';
 import {ClipboardImportModal} from '@/components/modals/ClipboardImportModal';
 import {ViewEditorModal} from '@/components/modals/ViewEditorModal';
 import {TriggerEditorModal} from '@/components/modals/TriggerEditorModal';
+import type {DatabaseSqlCapabilities} from '@/types/plugins';
+import {databaseImportFilters} from '@/utils/databaseTransfers';
 import {ConfirmModal} from '@/components/modals/ConfirmModal';
 import {RunRoutineModal} from '@/components/modals/RunRoutineModal';
+import {DebugRoutineModal} from '@/components/modals/DebugRoutineModal';
 import {Accordion} from './sidebar/Accordion';
 import {MetadataErrorIndicator} from './sidebar/MetadataErrorIndicator';
 import {SidebarTableItem} from './sidebar/SidebarTableItem';
@@ -115,8 +126,17 @@ import {SidebarPinnedGroup} from './sidebar/SidebarPinnedGroup';
 import {useExplorerPins} from '@/hooks/useExplorerPins';
 import {resolvePins, type PinnedObject} from '@/utils/explorerPins';
 import {NotebooksSection} from './sidebar/NotebooksSection';
+import {LinkedFoldersSection} from './sidebar/LinkedFoldersSection';
+import {
+    buildOpenLinkedFileIndex,
+    createLinkedFileTab,
+    findOpenLinkedFileTab,
+    getLinkedFolderErrorKey,
+    readLinkedSqlFile,
+} from '@/utils/linkedFolders';
 import {
     renameNotebook,
+    isNotebookDeleting,
     deleteNotebook,
     listNotebooks,
     NOTEBOOKS_CHANGED_EVENT,
@@ -169,7 +189,7 @@ import {
     type CreateTableTarget,
 } from '@/utils/createTable';
 
-export type SidebarTab = 'structure' | 'favorites' | 'history' | 'notebooks';
+export type SidebarTab = 'structure' | 'favorites' | 'history' | 'notebooks' | 'sqlFiles';
 
 interface ExplorerSidebarProps {
     sidebarWidth: number;
@@ -319,6 +339,7 @@ export const ExplorerSidebar = ({
     } | null>(null);
     const [objectDetails, setObjectDetails] = useState<SchemaObjectDetails | null>(null);
     const [schemaModal, setSchemaModal] = useState<TableTarget | null>(null);
+    const [schemaNotesModal, setSchemaNotesModal] = useState<TableTarget | null>(null);
     const [runRoutineModal, setRunRoutineModal] = useState<{
         routine: RoutineInfo;
         schema?: string;
@@ -330,6 +351,11 @@ export const ExplorerSidebar = ({
         schema?: string;
         database?: string;
         identityArgs?: string | null;
+    } | null>(null);
+    const [debugRoutine, setDebugRoutine] = useState<{
+        routine: RoutineInfo;
+        schema: string;
+        database: string;
     } | null>(null);
     const [isCreateTableModalOpen, setIsCreateTableModalOpen] = useState(false);
     const [createContainer, setCreateContainer] = useState<
@@ -405,6 +431,12 @@ export const ExplorerSidebar = ({
         query?: SavedQuery;
     }>({isOpen: false});
     const [dumpModal, setDumpModal] = useState<{database: string; schema?: string} | null>(null);
+    const tableTransferCapabilities = useTableTransferCapabilities();
+    const [transferModal, setTransferModal] = useState<{
+        table: string;
+        schema?: string;
+        database?: string;
+    } | null>(null);
     const [importModal, setImportModal] = useState<{
         inputFile: ChosenInputFile;
         database: string;
@@ -611,13 +643,48 @@ export const ExplorerSidebar = ({
     // The Notebooks section only lists the active connection's notebooks, so all
     // actions stay within activeConnectionId.
     const handleOpenNotebook = (nb: NotebookMetadata) => {
-        if (!activeConnectionId) return;
+        if (!activeConnectionId || isNotebookDeleting(nb.id)) return;
         openNotebook(activeConnectionId, nb.id, nb.title);
         navigate('/editor');
     };
 
+    // A linked file already open (same canonical path) is focused, never re-read
+    // over its tab, so unsaved edits survive a second click.
+    const handleOpenLinkedFile = async (
+        folderId: string,
+        relativePath: string,
+        location?: {lineNumber: number; columnNumber: number},
+    ) => {
+        if (!activeConnectionId) {
+            showAlert(t('linkedFolders.needsConnection'), {kind: 'info'});
+            return;
+        }
+        try {
+            const file = await readLinkedSqlFile(client, folderId, relativePath);
+            const existing = findOpenLinkedFileTab(tabs, file.path);
+            if (existing) {
+                setActiveTabId(existing.id);
+                if (location) {
+                    updateTab(existing.id, {pendingLocation: location});
+                }
+            } else {
+                addTab({
+                    ...createLinkedFileTab(folderId, relativePath, file),
+                    ...(location ? {pendingLocation: location} : {}),
+                });
+            }
+            navigate('/editor');
+        } catch (error) {
+            const key = getLinkedFolderErrorKey(error);
+            showAlert(`${t('editor.openSqlFileError')}: ${key ? t(key) : String(error)}`, {
+                title: t('common.error'),
+                kind: 'error',
+            });
+        }
+    };
+
     const handleRenameNotebook = async (notebookId: string, title: string) => {
-        if (!activeConnectionId) return;
+        if (!activeConnectionId || isNotebookDeleting(notebookId)) return;
         await renameNotebook(notebookId, activeConnectionId, title, client);
         const open = tabs.find((tb) => tb.notebookId === notebookId);
         if (open) updateTab(open.id, {title});
@@ -625,7 +692,6 @@ export const ExplorerSidebar = ({
 
     const handleDeleteNotebook = async (notebookId: string) => {
         if (!activeConnectionId) return;
-        // Clears cache + timers first, so closing the tab below won't re-save it.
         await deleteNotebook(notebookId, activeConnectionId, client);
         const open = tabs.find((tb) => tb.notebookId === notebookId);
         if (open) closeTab(open.id);
@@ -946,9 +1012,41 @@ export const ExplorerSidebar = ({
                   })
             : undefined;
 
+    const sqlCapabilitiesCacheRef = useRef<{
+        connectionId: string;
+        capabilities: DatabaseSqlCapabilities | null;
+    } | null>(null);
+    useEffect(() => {
+        if (!activeConnectionId) {
+            sqlCapabilitiesCacheRef.current = null;
+            return;
+        }
+        const connectionId = activeConnectionId;
+        let cancelled = false;
+        void Promise.resolve()
+            .then(() => client.call('get_database_sql_capabilities', {connectionId}))
+            .then((capabilities) => {
+                if (!cancelled) {
+                    sqlCapabilitiesCacheRef.current = {connectionId, capabilities};
+                }
+            })
+            .catch(() => {
+                if (!cancelled) {
+                    sqlCapabilitiesCacheRef.current = {connectionId, capabilities: null};
+                }
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [activeConnectionId, client]);
+
     const handleImportDatabase = async (database?: string, schema?: string) => {
+        const cached =
+            sqlCapabilitiesCacheRef.current?.connectionId === activeConnectionId
+                ? sqlCapabilitiesCacheRef.current.capabilities
+                : null;
         const inputFile = await platform.chooseInputFile({
-            filters: [{name: 'SQL / Zip File', extensions: ['sql', 'zip']}],
+            filters: databaseImportFilters(cached),
         });
         if (inputFile) {
             setPendingImport({
@@ -1454,6 +1552,17 @@ export const ExplorerSidebar = ({
                     </div>
                 </div>
 
+                <SlotAnchor
+                    name="explorer.connection.actions"
+                    context={{
+                        connectionId: activeConnectionId,
+                        connectionName: activeConnectionName ?? null,
+                        driver: activeDriver,
+                        schema: activeSchema,
+                    }}
+                    className="shrink-0 min-w-0 flex flex-col gap-2 px-3 py-2 border-b border-default"
+                />
+
                 {/* Tab bar */}
                 <div className="flex items-center border-b border-default bg-base px-1">
                     {[
@@ -1475,6 +1584,11 @@ export const ExplorerSidebar = ({
                             icon: BookOpen,
                             label: t('sidebar.notebooks.tab'),
                             count: notebookCount,
+                        },
+                        {
+                            id: 'sqlFiles' as const,
+                            icon: FolderTree,
+                            label: t('linkedFolders.tab'),
                         },
                     ].map((tab) => {
                         const isActive = sidebarTab === tab.id;
@@ -1815,6 +1929,8 @@ export const ExplorerSidebar = ({
                     {sidebarTab === 'history' && (
                         <div className="animate-fade-in">
                             <QueryHistorySection
+                                connectionId={activeConnectionId}
+                                dialect={activeCapabilities?.sql_dialect ?? activeDriver ?? null}
                                 entries={historyEntries}
                                 isLoading={isHistoryLoading}
                                 isPaused={isHistoryPaused}
@@ -1858,6 +1974,26 @@ export const ExplorerSidebar = ({
                             onOpen={handleOpenNotebook}
                             onRename={handleRenameNotebook}
                             onDelete={handleDeleteNotebook}
+                        />
+                    )}
+
+                    {sidebarTab === 'structure' && (
+                        <SlotAnchor
+                            name="explorer.services"
+                            context={{
+                                connectionId: activeConnectionId,
+                                connectionName: activeConnectionName ?? null,
+                                driver: activeDriver,
+                                schema: activeSchema,
+                            }}
+                        />
+                    )}
+
+                    {/* SQL Files tab: explicitly linked local folders of scripts */}
+                    {sidebarTab === 'sqlFiles' && (
+                        <LinkedFoldersSection
+                            openFiles={buildOpenLinkedFileIndex(tabs)}
+                            onOpenFile={handleOpenLinkedFile}
                         />
                     )}
 
@@ -3683,6 +3819,20 @@ export const ExplorerSidebar = ({
                                               });
                                           },
                                       },
+                                      {
+                                          label: t('sidebar.schemaNotes'),
+                                          icon: NotebookPen,
+                                          disabled: !activeConnectionId,
+                                          action: () => {
+                                              if (!activeConnectionId) return;
+                                              setSchemaNotesModal({
+                                                  connectionId: activeConnectionId,
+                                                  tableName: contextMenu.id,
+                                                  schema: ctxSchema ?? activeSchema ?? undefined,
+                                                  database: ctxDatabase,
+                                              });
+                                          },
+                                      },
                                       activeCapabilities?.no_connection_required !== true
                                           ? {
                                                 label: t('sidebar.viewERDiagram'),
@@ -3739,6 +3889,23 @@ export const ExplorerSidebar = ({
                                                     setClipboardImportSchema(ctxSchema);
                                                     setIsClipboardImportOpen(true);
                                                 },
+                                            }
+                                          : null,
+                                      tableTransferCapabilities &&
+                                      canTransferFrom(
+                                          tableTransferCapabilities.pairs,
+                                          activeDriver ?? '',
+                                      )
+                                          ? {
+                                                label: t('tableRowTransfer.contextMenuLabel'),
+                                                icon: ArrowRightLeft,
+                                                action: () =>
+                                                    setTransferModal({
+                                                        table: contextMenu.id,
+                                                        schema:
+                                                            ctxSchema ?? activeSchema ?? undefined,
+                                                        database: ctxDatabase,
+                                                    }),
                                             }
                                           : null,
                                       supportsTableExport(activeCapabilities)
@@ -4319,6 +4486,25 @@ export const ExplorerSidebar = ({
                                                 const canManageRoutines =
                                                     activeCapabilities?.routine_management === true;
                                                 return [
+                                                    activeCapabilities?.routine_debug === 1 &&
+                                                    !activeCapabilities.readonly &&
+                                                    routineData &&
+                                                    routineSchema &&
+                                                    (routineDatabase || activeDatabaseName)
+                                                        ? {
+                                                              label: t('routineDebug.title'),
+                                                              icon: Play,
+                                                              action: () =>
+                                                                  setDebugRoutine({
+                                                                      routine: routineData,
+                                                                      schema: routineSchema,
+                                                                      database:
+                                                                          routineDatabase ||
+                                                                          activeDatabaseName ||
+                                                                          '',
+                                                                  }),
+                                                          }
+                                                        : null,
                                                     canManageRoutines
                                                         ? {
                                                               label: t('routines.menuRun'),
@@ -5046,6 +5232,15 @@ export const ExplorerSidebar = ({
                 />
             )}
 
+            {schemaNotesModal && (
+                <SchemaNotesModal
+                    isOpen={true}
+                    target={schemaNotesModal}
+                    connectionName={activeConnectionName || schemaNotesModal.connectionId}
+                    onClose={() => setSchemaNotesModal(null)}
+                />
+            )}
+
             {isCreateTableModalOpen && (
                 <CreateTableModal
                     isOpen={isCreateTableModalOpen}
@@ -5188,6 +5383,17 @@ export const ExplorerSidebar = ({
                     ).map((t) => t.name)}
                     schema={dumpModal.schema}
                     database={dumpModal.schema ? dumpModal.database : undefined}
+                />
+            )}
+
+            {transferModal && activeConnectionId && (
+                <TableTransferModal
+                    isOpen={true}
+                    onClose={() => setTransferModal(null)}
+                    sourceConnectionId={activeConnectionId}
+                    sourceTable={transferModal.table}
+                    sourceSchema={transferModal.schema}
+                    sourceDatabase={transferModal.database}
                 />
             )}
 
@@ -5402,6 +5608,14 @@ export const ExplorerSidebar = ({
             />
 
             {/* Run routine with parameters */}
+            {debugRoutine && activeConnectionId && (
+                <DebugRoutineModal
+                    key={`${activeConnectionId}:${debugRoutine.routine.name}:${debugRoutine.routine.identity_args ?? ''}`}
+                    connectionId={activeConnectionId}
+                    {...debugRoutine}
+                    onClose={() => setDebugRoutine(null)}
+                />
+            )}
             {runRoutineModal && activeConnectionId && (
                 <RunRoutineModal
                     isOpen={true}

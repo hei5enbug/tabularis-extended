@@ -89,6 +89,7 @@ const TARGET_KEYS: &[&str] = &[
     "driver",
     "host",
     "port",
+    "unix_socket_path",
     "username",
     "ssl_mode",
     "ssl_ca",

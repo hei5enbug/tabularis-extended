@@ -1,6 +1,6 @@
-# Tabularis Extended 0.32.0+extended.1
+# Tabularis Extended 0.35.0+extended.1
 
-Tabularis Extended is a personal fork of Tabularis 0.32.0. It runs beside the official app and gives its MCP
+Tabularis Extended is a personal fork of Tabularis 0.35.0. It runs beside the official app and gives its MCP
 server the database features that coding agents expect from a database IDE.
 
 ## Coexistence with the official app
@@ -42,8 +42,8 @@ feature is not copied.
 | Spatial | `spatial` | `0.1.0` | UI plugin for PostGIS maps; it has no driver process |
 
 Plugin UIs run in the upstream sandbox frame. Spatial and Cosmos DB for NoSQL run in the main window instead,
-because they need host hooks, assets, and workers that the sandbox does not offer. Sandboxed UIs built for the
-`0.4.0` guest API also load, and they can hide the password field when a connection needs no password.
+because they need host hooks, assets, and workers that the sandbox does not offer. The sandbox offers guest API
+`0.4.2`. It loads UIs that declare API `0.4.x`, `0.1.0`, `0.1.1`, or none, and refuses a UI that declares `0.2.x`.
 
 Spatial finds the schema that holds the PostGIS extension, so PostGIS installed outside `public` also works.
 
@@ -100,6 +100,8 @@ features and saved maps, Entra sign-in, and server activity.
 
 - Read-only mode (`mcp_readonly_default`, `mcp_readonly_connections`) and the approval mode (`mcp_approval_mode`)
   apply to both `run_query` and the service tools.
+- A saved connection marked read-only refuses every write, including one from the app. A connection's own MCP
+  approval mode replaces `mcp_approval_mode` for that connection. Both also hold for the service tools.
 - A statement counts as a read only when the classifier proves it is one read. `SELECT … INTO`, `EXEC`, `CALL`,
   and a write keyword after a read without a semicolon count as writes. A keyword right after AS is read as an
   alias. When read-only mode refuses a query that could not be proven a read, the message suggests quoting
@@ -138,6 +140,19 @@ conflict on, without touching the work tree. `sync` merges it on a new branch an
 name, identifiers, and version.
 
 ## Verification status
+
+### 0.35.0+extended.1
+
+Local checks on 2026-12-28, macOS arm64:
+
+- Host: 3,972 Rust library tests and 11,101 frontend tests passed.
+- Contracts: 466 Node tests and 364 Rust tests passed.
+- Spatial: 161 UI tests passed. Azure: 682 unit, 126 UI, and 15 protocol tests passed.
+- Local containers: 204 PostgreSQL 16 and 8 MySQL 8.4 integration tests passed.
+- The server-only build without Tauri compiled, and lint, type checks, and the web build passed.
+
+Not checked: GitHub CI, the browser end-to-end tests, the installed app, and the PostgreSQL Plus and SQL Server Plus
+packages against this host.
 
 ### 0.32.0+extended.1
 

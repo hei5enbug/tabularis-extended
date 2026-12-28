@@ -4,7 +4,6 @@ import * as explainApi from '@tabularis/explain';
 
 import type {TabularisClient} from '@/api/client';
 import * as pluginApi from '@/pluginApi';
-import {API_VERSION} from '@/pluginApiVersion';
 import type {SlotComponentProps} from '@/types/pluginSlots';
 
 /**
@@ -14,6 +13,9 @@ import type {SlotComponentProps} from '@/types/pluginSlots';
  * the sandboxed frame.
  */
 const IN_PROCESS_PLUGIN_IDS: ReadonlySet<string> = new Set(['spatial', 'cosmos-nosql']);
+
+/** Plugin API version the main window reports to in-process bundles. */
+export const IN_PROCESS_API_VERSION = '0.2.0';
 
 export function runsInProcess(pluginId: string): boolean {
     return IN_PROCESS_PLUGIN_IDS.has(pluginId);
@@ -32,7 +34,7 @@ function exposePluginGlobals(): void {
     host.React = React;
     host.ReactJSXRuntime = ReactJSXRuntime;
     host.__TABULARIS_API__ = pluginApi;
-    host.__TABULARIS_API_VERSION__ = API_VERSION;
+    host.__TABULARIS_API_VERSION__ = IN_PROCESS_API_VERSION;
     host.__TABULARIS_EXPLAIN__ = explainApi;
 }
 

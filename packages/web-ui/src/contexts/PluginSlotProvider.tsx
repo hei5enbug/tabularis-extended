@@ -8,8 +8,11 @@ import type {SlotContribution, SlotName, SlotContext} from '@/types/pluginSlots'
 import {VALID_SLOTS} from '@/types/pluginSlots';
 import type {PluginManifest} from '@/types/plugins';
 import {SandboxedPluginFrame} from '@/plugins/sandbox/SandboxedPluginFrame';
-import {GUEST_API_VERSION} from '@/plugins/sandbox/guestApiVersion';
-import {loadInProcessComponent, runsInProcess} from '@/plugins/inProcessPlugins';
+import {
+    IN_PROCESS_API_VERSION,
+    loadInProcessComponent,
+    runsInProcess,
+} from '@/plugins/inProcessPlugins';
 import type {TabularisClient} from '@/api/client';
 import {API_VERSION} from '@/pluginApiVersion';
 import {isPluginApiCompatible} from '@/utils/pluginApiCompatibility';
@@ -54,11 +57,10 @@ async function loadExternalPluginContributions(
     // except for the fork-owned extensions that runsInProcess names.
     const byModule = new Map<string, typeof manifest.ui_extensions>();
     for (const entry of manifest.ui_extensions) {
-        // A sandboxed bundle runs on the guest runtime, so the guest's API also counts.
         const compatible =
             isPluginApiCompatible(API_VERSION, entry.api_version) ||
-            (!runsInProcess(manifest.id) &&
-                isPluginApiCompatible(GUEST_API_VERSION, entry.api_version));
+            (runsInProcess(manifest.id) &&
+                isPluginApiCompatible(IN_PROCESS_API_VERSION, entry.api_version));
         if (!compatible) {
             console.warn(
                 `[PluginSlot] Plugin "${manifest.id}" requires incompatible plugin API ${entry.api_version ?? 'unknown'}; host is ${API_VERSION}. Skipping.`,
@@ -72,10 +74,10 @@ async function loadExternalPluginContributions(
 
     const contributions: SlotContribution[] = [];
     for (const [modulePath, entries] of byModule) {
-        let component: SlotContribution['component'] | null;
+        let inProcessComponent: SlotContribution['component'] | null = null;
         if (runsInProcess(manifest.id)) {
             try {
-                component = await loadInProcessComponent(client, manifest.id, modulePath);
+                inProcessComponent = await loadInProcessComponent(client, manifest.id, modulePath);
             } catch (err) {
                 console.error(
                     `[PluginSlot] Failed to load module "${modulePath}" for plugin "${manifest.id}":`,
@@ -83,23 +85,27 @@ async function loadExternalPluginContributions(
                 );
                 continue;
             }
-            if (!component) {
+            if (!inProcessComponent) {
                 console.warn(
                     `[PluginSlot] Plugin "${manifest.id}" module "${modulePath}" has no default component export. Skipping.`,
                 );
                 continue;
             }
-        } else {
-            component = ({context, pluginId}) => (
-                <SandboxedPluginFrame pluginId={pluginId} module={modulePath} context={context} />
-            );
         }
         for (const entry of entries) {
             if (!VALID_SLOTS.has(entry.slot)) continue;
             contributions.push({
                 pluginId: manifest.id,
                 slot: entry.slot as SlotName,
-                component,
+                component:
+                    inProcessComponent ??
+                    (({context, pluginId}) => (
+                        <SandboxedPluginFrame
+                            pluginId={pluginId}
+                            module={modulePath}
+                            context={{...context, __tabularisSlot: entry.slot}}
+                        />
+                    )),
                 order: entry.order,
                 when: entry.driver ? (ctx: SlotContext) => ctx.driver === entry.driver : undefined,
             });

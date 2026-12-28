@@ -18,6 +18,8 @@ fn saved(id: &str) -> SavedConnection {
         credential_ref: None,
         version: 1,
         allow_writes: false,
+        read_only: false,
+        approval_mode: None,
         auth_revision: "revision-1".into(),
     }
 }

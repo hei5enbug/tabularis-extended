@@ -67,6 +67,8 @@ pub fn saved(id: &str) -> SavedConnection {
         credential_ref: None,
         version: 1,
         allow_writes: false,
+        read_only: false,
+        approval_mode: None,
         auth_revision: "auth-1".into(),
     }
 }

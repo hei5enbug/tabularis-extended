@@ -361,6 +361,7 @@ mod tests {
             tag_ids: None,
             environment: None,
             revision: crate::models::INITIAL_REVISION,
+            managed: false,
         }
     }
 
@@ -396,6 +397,7 @@ mod tests {
             tag_ids: None,
             environment: None,
             revision: crate::models::INITIAL_REVISION,
+            managed: false,
         };
 
         // Simulate the pattern used in update_connection after the fix.
@@ -413,6 +415,7 @@ mod tests {
             tag_ids: None,
             environment: None,
             revision: crate::models::INITIAL_REVISION,
+            managed: false,
         };
 
         let app = updated
@@ -1363,6 +1366,7 @@ mod tests {
             environment: None,
             plugin_secret_keys: Vec::new(),
             revision: crate::models::INITIAL_REVISION,
+            managed: false,
         }
     }
 
@@ -1804,6 +1808,7 @@ pub(crate) fn sql_builder_params(
     database: Option<String>,
 ) -> ConnectionParams {
     let mut params = saved.params.clone();
+    crate::application::read_only::prepare_params(&mut params);
     params.connection_id = Some(saved.id.clone());
     if crate::drivers::registry::is_local_path_driver(&params.driver) {
         params.database = crate::fs_path::sanitize_database_selection(&params.database);

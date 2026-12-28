@@ -86,6 +86,7 @@ fn runtime(dir: &Path, params: &ConnectionParams) -> RuntimeContext {
         tag_ids: None,
         environment: None,
         revision: 0,
+        managed: false,
     };
     tabularis_lib::persistence::update_connections_file(
         &runtime.paths.connections_file(),

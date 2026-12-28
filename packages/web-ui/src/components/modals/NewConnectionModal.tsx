@@ -35,11 +35,16 @@ import {
 } from '@/types/proxy';
 import {TagSelector} from './NewConnectionModal/TagSelector';
 import {EnvironmentSelect} from './NewConnectionModal/EnvironmentSelect';
+import {McpApprovalSelect} from './NewConnectionModal/McpApprovalSelect';
+import type {McpApprovalMode} from '@/types/ai';
 import {usePlatformCapabilities} from '@/hooks/usePlatformCapabilities';
+import {useLocalAdminAccess} from '@/hooks/useLocalAdminAccess';
 import {choosePlatformSavePath, choosePlatformServerPath} from '@/platform/dialogs';
 import clsx from 'clsx';
 import {SshConnectionsModal} from './SshConnectionsModal';
 import {K8sConnectionsModal} from './K8sConnectionsModal';
+import {CredentialProfilesModal} from './CredentialProfilesModal';
+import {CredentialProfileConnectionFields} from './CredentialProfileConnectionFields';
 import {Select} from '@/components/ui/Select';
 import {SlotAnchor} from '@/components/ui/SlotAnchor';
 import type {PluginSecretFieldState} from '@/types/pluginSlots';
@@ -73,6 +78,9 @@ import {
 import {
     parseConnectTimeoutSecs,
     parseQueryTimeoutSecs,
+    hasUnixSockets,
+    isSocketEligible,
+    unixSocketPathIssue,
     updateExtraField,
     withoutBlankSslMode,
 } from '@/utils/connections';
@@ -84,6 +92,7 @@ import {
     supportsQueryTimeout,
 } from '@/utils/driverCapabilities';
 import {toErrorMessage} from '@/utils/errors';
+import {supportsReadOnlyQueries} from '@/utils/connectionPolicy';
 import {classifyConnectionError, type ClassifiedConnectionError} from '@/utils/connectionErrors';
 import {ConnectionDiagnosticsModal} from './connection/ConnectionDiagnosticsModal';
 import {testStepLabelKey, type ConnectionTestLogEntry} from '@/utils/connectionTest';
@@ -99,6 +108,22 @@ import {
     type ConnectionEditSnapshot,
 } from '@/utils/connectionEdit';
 import {ConfirmModal} from './ConfirmModal';
+import {
+    createCredentialProfile,
+    deleteCredentialProfile,
+    loadCredentialProfiles,
+    validateCredentialProfileForm,
+    type CredentialProfile,
+} from '@/utils/credentialProfiles';
+import {
+    isCredentialProfileLinked,
+    shouldLockUsernameToProfile,
+    applySaveAsPersistenceErrorToRollbackState,
+    shouldRollbackSaveAsCredentialProfile,
+    shouldShowDatabasePasswordField,
+    stripInlineSecretsForCredentialProfile,
+    type SaveAsCredentialProfileRollbackState,
+} from '@/utils/connectionCredentialProfile';
 import {getDriverIcon, getDriverColorStyle, isUrlIcon} from '@/utils/driverUI';
 import {
     parseConnectionString,
@@ -116,6 +141,7 @@ import {DriverVersionPicker} from './connection/DriverVersionPicker';
 import {InstallGate} from './connection/InstallGate';
 import {useTabularisClient} from '@/hooks/useTabularisClient';
 import {PLUGIN_INSTALL_DEADLINE_MS} from '@/api/pluginLifecycle';
+import {withEnabledExternalDriver} from '@/utils/plugins';
 import {
     resolveEngineSelection,
     type EngineGroup,
@@ -139,6 +165,8 @@ const paradigmAccent = (p: string): string => PARADIGM_ACCENT[p] ?? '#64748b';
 
 interface ConnectionParams {
     driver: string;
+    read_only?: boolean;
+    mcp_approval_mode?: McpApprovalMode | null;
     host?: string;
     port?: number;
     username?: string;
@@ -162,6 +190,7 @@ interface ConnectionParams {
     pipes_as_concat?: boolean;
     // When true, the password field is an RDS auth token (mysql only).
     use_iam_auth?: boolean;
+    credential_profile_id?: string;
     // SSH
     ssh_enabled?: boolean;
     ssh_connection_id?: string;
@@ -173,6 +202,9 @@ interface ConnectionParams {
     ssh_key_file?: string;
     ssh_key_passphrase?: string;
     ssh_allow_passphrase_prompt?: boolean;
+    // Unix socket at the connection's destination, replacing host:port:
+    // dialed locally without a tunnel, by the SSH server with SSH enabled
+    unix_socket_path?: string;
     save_in_keychain?: boolean;
     // K8s
     k8s_enabled?: boolean;
@@ -248,6 +280,8 @@ const FieldInput = ({
     placeholder,
     autoFocus,
     className,
+    readOnly,
+    inputId,
 }: {
     label: string;
     value: string | number | undefined;
@@ -256,22 +290,33 @@ const FieldInput = ({
     placeholder?: string;
     autoFocus?: boolean;
     className?: string;
+    readOnly?: boolean;
+    inputId?: string;
 }) => {
+    const {t} = useTranslation();
+    const generatedId = useId();
+    const fieldId = inputId ?? generatedId;
     const [showPassword, setShowPassword] = useState(false);
     const isPassword = type === 'password';
 
     return (
         <div className={clsx('flex flex-col gap-1', className)}>
-            <label className="text-[10px] uppercase font-semibold tracking-wider text-muted">
+            <label
+                className="text-[10px] uppercase font-semibold tracking-wider text-muted"
+                htmlFor={fieldId}
+            >
                 {label}
             </label>
             <div className="relative group">
                 <input
+                    id={fieldId}
                     type={isPassword ? (showPassword ? 'text' : 'password') : type}
                     value={value ?? ''}
                     onChange={(e) => onChange(e.target.value)}
                     placeholder={placeholder}
                     autoFocus={autoFocus}
+                    readOnly={readOnly}
+                    aria-readonly={readOnly ? true : undefined}
                     autoCorrect="off"
                     autoCapitalize="off"
                     autoComplete="off"
@@ -287,6 +332,9 @@ const FieldInput = ({
                         onClick={() => setShowPassword(!showPassword)}
                         className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-muted hover:text-primary transition-colors focus:outline-none"
                         tabIndex={-1}
+                        aria-label={
+                            showPassword ? t('common.hidePassword') : t('common.showPassword')
+                        }
                     >
                         {showPassword ? <EyeOff size={14} /> : <Eye size={14} />}
                     </button>
@@ -304,6 +352,7 @@ export const NewConnectionModal = ({
 }: NewConnectionModalProps) => {
     const client = useTabularisClient();
     const platform = usePlatformCapabilities();
+    const localAdmin = useLocalAdminAccess();
     const open = (options: Parameters<typeof choosePlatformServerPath>[1]) =>
         choosePlatformServerPath(platform, options);
     const save = (options: Parameters<typeof choosePlatformSavePath>[1]) =>
@@ -314,7 +363,7 @@ export const NewConnectionModal = ({
     const sslModeHintId = useId();
     const defaultDatabaseInputId = useId();
     const defaultDatabaseHintId = useId();
-    const {drivers, refresh: refreshDrivers} = useDrivers();
+    const {drivers, allDrivers, refresh: refreshDrivers} = useDrivers();
     const {settings, updateSetting} = useSettings();
     const {invalidate: invalidateK8sAsync, run: runK8sAsync} = useLatestAsync();
     const {run: runSsmAsync} = useLatestAsync();
@@ -327,7 +376,19 @@ export const NewConnectionModal = ({
 
     // ── form state ──
     const [driver, setDriver] = useState<string>('mysql');
-    const activeDriver = drivers.find((d) => d.id === driver) ?? drivers[0];
+    const activeDriver =
+        drivers.find((d) => d.id === driver) ??
+        allDrivers.find((d) => d.id === driver) ??
+        drivers[0];
+    // The declaration owns the form even if its bundle has not loaded or failed.
+    const hasPluginSetup =
+        activeDriver?.is_builtin !== true &&
+        activeDriver?.ui_extensions?.some(
+            (entry) =>
+                entry.slot === 'connection-modal.setup' &&
+                (!entry.driver || entry.driver === driver),
+        ) === true;
+    const isNewPluginSetup = hasPluginSetup && !isEditing;
     const isLocalPathDriver = isLocalDriver(activeDriver?.capabilities);
     // Capability-driven, not driver-id-driven: a driver whose manifest EXPLICITLY
     // declares the postgres SQL dialect (builtin "postgres" or a plugin like
@@ -362,7 +423,7 @@ export const NewConnectionModal = ({
             // built-in (mysql).
             await updateSetting(
                 'activeExternalDrivers',
-                Array.from(new Set([...(settings.activeExternalDrivers ?? []), slug])),
+                withEnabledExternalDriver(settings.activeExternalDrivers, allDrivers, slug),
             );
             catalogue.refresh();
             refreshDrivers();
@@ -497,7 +558,10 @@ export const NewConnectionModal = ({
 
     // ── SSH ──
     const [sshConnections, setSshConnections] = useState<SshConnection[]>([]);
+    const [credentialProfiles, setCredentialProfiles] = useState<CredentialProfile[]>([]);
+    const [pendingSaveAsProfileName, setPendingSaveAsProfileName] = useState<string | undefined>();
     const [isSshModalOpen, setIsSshModalOpen] = useState(false);
+    const [isCredentialProfilesModalOpen, setIsCredentialProfilesModalOpen] = useState(false);
     const [sshMode, setSshMode] = useState<'existing' | 'inline'>('existing');
     const [sshTestStatus, setSshTestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>(
         'idle',
@@ -681,6 +745,26 @@ export const NewConnectionModal = ({
         !noConnectionRequired &&
         activeDriver?.capabilities?.file_based === false &&
         !activeDriver?.capabilities?.folder_based;
+    // A local socket needs the driver capability and a platform with Unix
+    // sockets; through SSH the server dials it, so Windows can use that too.
+    const supportsUnixSocket = activeDriver?.capabilities?.unix_socket === true && hasUnixSockets();
+    const tunnelEnabled =
+        !!formData.ssh_enabled || !!formData.k8s_enabled || !!formData.ssm_enabled;
+    const socketPathSet = !!formData.unix_socket_path?.trim();
+    const canUseSocket = isSocketEligible(activeDriver?.capabilities, formData);
+    const socketMode = canUseSocket && formData.unix_socket_path !== undefined;
+    // The socket replaces host:port at the destination: dialed by the SSH
+    // server when SSH is enabled, locally otherwise (capability-gated). K8s
+    // and AWS SSM tunnels ignore it (TCP forwards only).
+    const usesForwardSocket = !!formData.ssh_enabled && socketPathSet;
+    const usesLocalSocket = supportsUnixSocket && !tunnelEnabled && socketPathSet;
+    const usesSocket = usesForwardSocket || usesLocalSocket;
+    const socketPathIssue = unixSocketPathIssue(formData.unix_socket_path ?? '');
+    const socketPathPlaceholder = isPostgresDialect
+        ? '/var/run/postgresql/.s.PGSQL.5432'
+        : formData.ssh_enabled
+          ? '/var/run/mysqld/mysqld.sock'
+          : '/tmp/mysql.sock';
     const k8sDefaultPort = activeDriver?.default_port ?? undefined;
     // Derive K8s ports instead of seeding formData so edit flows with no saved port are covered.
     const getK8sAutoPort = (params: Partial<ConnectionParams>) =>
@@ -787,7 +871,12 @@ export const NewConnectionModal = ({
     const setCredentialFieldsHidden = useCallback((hidden: boolean) => {
         setCredentialFieldsHiddenState(hidden);
         if (hidden) {
-            setFormData((prev) => ({...prev, username: '', password: ''}));
+            setFormData((prev) => ({
+                ...prev,
+                username: '',
+                password: '',
+                credential_profile_id: undefined,
+            }));
         }
     }, []);
     // Same contract for the password input alone: the username stays visible.
@@ -859,6 +948,11 @@ export const NewConnectionModal = ({
     const loadSshConnectionsList = async () => {
         const result = await loadSshConnections(client);
         setSshConnections(result);
+    };
+
+    const loadCredentialProfilesList = async () => {
+        const result = await loadCredentialProfiles(client);
+        setCredentialProfiles(result);
     };
 
     const loadK8sConnectionsList = async () => {
@@ -1116,6 +1210,7 @@ export const NewConnectionModal = ({
                 setTestLog([]);
                 setIsDiagnosticsOpen(false);
                 testProgressIdRef.current = null;
+                setPendingSaveAsProfileName(undefined);
             });
         }
     }, [cancelInlineK8sWork, isOpen]);
@@ -1127,6 +1222,21 @@ export const NewConnectionModal = ({
         resetK8sPathOverrides();
         onClose();
     }, [cancelInlineK8sWork, onClose, resetK8sPathOverrides]);
+
+    const onPluginConnectionCreated = useCallback(async () => {
+        wasSavedRef.current = true;
+        await onSave?.();
+    }, [onSave]);
+    const setupSlotContext = useMemo(
+        () => ({
+            driver,
+            connectionId: initialConnection?.id ?? null,
+            isEditing,
+            onConnectionCreated: onPluginConnectionCreated,
+            onClose: handleClose,
+        }),
+        [driver, initialConnection?.id, isEditing, onPluginConnectionCreated, handleClose],
+    );
 
     const ensureInlineK8sPaths = useCallback(async (): Promise<InlineK8sPathCheck> => {
         if (k8sMode !== 'inline') {
@@ -1153,7 +1263,9 @@ export const NewConnectionModal = ({
         const startingSnapshot = actionSnapshotRef.current;
 
         try {
-            const inlinePaths = await ensureInlineK8sPaths();
+            const inlinePaths: InlineK8sPathCheck = hasPluginSetup
+                ? {allowed: true}
+                : await ensureInlineK8sPaths();
             if (activeActionRef.current !== actionId) {
                 finishFormAction(actionId);
                 return null;
@@ -1179,7 +1291,7 @@ export const NewConnectionModal = ({
             finishFormAction(actionId);
             throw error;
         }
-    }, [beginFormAction, ensureInlineK8sPaths, finishFormAction, t]);
+    }, [beginFormAction, ensureInlineK8sPaths, finishFormAction, hasPluginSetup, t]);
 
     const withInlineK8sPaths = useCallback(
         (
@@ -1350,8 +1462,13 @@ export const NewConnectionModal = ({
                     setSshTabError(true);
                     return;
                 }
-                await testSshConnection(selected, {progressId}, client);
-                target = `${selected.user}@${selected.host}:${selected.port}`;
+                const effectiveUser = formData.ssh_user?.trim() || selected.user;
+                await testSshConnection(
+                    effectiveUser !== selected.user ? {...selected, user: effectiveUser} : selected,
+                    {progressId},
+                    client,
+                );
+                target = `${effectiveUser}@${selected.host}:${selected.port}`;
             } else {
                 const port = formData.ssh_port || 22;
                 await testSshConnection(
@@ -1832,17 +1949,22 @@ export const NewConnectionModal = ({
         setLoadingDatabases(true);
         setDatabaseLoadError(null);
         try {
-            const listParamsBase: Partial<ConnectionParams> = {
+            const merged: Partial<ConnectionParams> = {
                 ...formData,
                 ...overrides,
                 driver: effectiveDriver,
-                port:
-                    overrides?.port != null
-                        ? Number(overrides.port)
-                        : formData.port != null
-                          ? Number(formData.port)
-                          : undefined,
             };
+            const effectiveCanUseSocket = isSocketEligible(targetDriver?.capabilities, merged);
+            const effectiveSocketMode =
+                effectiveCanUseSocket && merged.unix_socket_path !== undefined;
+
+            const listParamsBase: Partial<ConnectionParams> = {
+                ...merged,
+                port: merged.port != null ? Number(merged.port) : undefined,
+            };
+            if (!effectiveSocketMode) {
+                delete listParamsBase.unix_socket_path;
+            }
             const listParams: Partial<ConnectionParams> = {
                 ...listParamsBase,
                 k8s_port: resolveK8sPort(listParamsBase),
@@ -2106,6 +2228,13 @@ export const NewConnectionModal = ({
                 if (editIsMultiDb && editHasExplicitSelection) {
                     void loadDatabases(params, isCurrentInit);
                 }
+                if (params.credential_profile_id) {
+                    setFormData((previous) => ({
+                        ...previous,
+                        credential_profile_id: params.credential_profile_id,
+                        password: '',
+                    }));
+                }
             } else {
                 setName('');
                 setDriver('mysql');
@@ -2136,13 +2265,21 @@ export const NewConnectionModal = ({
             if (!isCurrentInit()) return;
             setSshConnections(nextSshConnections);
 
+            if (localAdmin) {
+                const nextCredentialProfiles = await loadCredentialProfiles(client);
+                if (!isCurrentInit()) return;
+                setCredentialProfiles(nextCredentialProfiles);
+            } else {
+                setCredentialProfiles([]);
+            }
+
             const nextK8sConnections = await loadK8sConnections(client);
             if (!isCurrentInit()) return;
             setK8sConnections(nextK8sConnections);
         };
         void init();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isOpen, initialConnection, reloadToken]);
+    }, [isOpen, initialConnection, reloadToken, localAdmin, client]);
 
     // After a conflict, replaces every local edit with the latest saved version.
     const reloadLatestConnection = async () => {
@@ -2184,6 +2321,7 @@ export const NewConnectionModal = ({
             database: '',
             ssl_mode: '',
             ssh_enabled: false,
+            credential_profile_id: undefined,
             ssh_connection_id: undefined,
             ssh_host: undefined,
             ssh_port: 22,
@@ -2247,10 +2385,15 @@ export const NewConnectionModal = ({
         // explicit intent to use it — activate it so the form resolves it instead of
         // falling back to a built-in. (Not-installed drivers route through the
         // InstallGate, which activates on install.)
-        if (!d.isBuiltin && d.installed) {
+        if (
+            !d.isBuiltin &&
+            d.installed &&
+            settings.activeExternalDrivers != null &&
+            !settings.activeExternalDrivers.includes(d.slug)
+        ) {
             void updateSetting(
                 'activeExternalDrivers',
-                Array.from(new Set([...(settings.activeExternalDrivers ?? []), d.slug])),
+                withEnabledExternalDriver(settings.activeExternalDrivers, allDrivers, d.slug),
             );
         }
     };
@@ -2266,6 +2409,7 @@ export const NewConnectionModal = ({
     };
 
     const testConnection = async () => {
+        if (hasPluginSetup) return false;
         if (step === 'catalogue') return false;
         if (installStatus === 'installing') return false;
         if (activeDriverNotInstalled && activeCatalogueDriver) {
@@ -2312,6 +2456,7 @@ export const NewConnectionModal = ({
                 const testParamsBase: Partial<ConnectionParams> = {
                     driver,
                     ...formData,
+                    unix_socket_path: socketMode ? formData.unix_socket_path : undefined,
                     port: formData.port != null ? Number(formData.port) : undefined,
                     k8s_port: effectiveK8sPort,
                     database: isOptedInMultiDb
@@ -2328,8 +2473,13 @@ export const NewConnectionModal = ({
                             ) ?? '')
                           : formData.database,
                 };
-                const testParams = withoutBlankSslMode(
-                    withInlineK8sPaths(testParamsBase, inlinePaths.options),
+                if (!socketMode) {
+                    delete testParamsBase.unix_socket_path;
+                }
+                const testParams = stripInlineSecretsForCredentialProfile(
+                    withoutBlankSslMode(
+                        withInlineK8sPaths(testParamsBase, inlinePaths.options),
+                    ) as ConnectionParams,
                 );
                 const invokeTest = () =>
                     client.call('test_connection', {
@@ -2457,6 +2607,7 @@ export const NewConnectionModal = ({
     const liveTestStep = testLog.length > 0 ? testLog[testLog.length - 1] : null;
 
     const saveConnection = async () => {
+        if (isNewPluginSetup) return;
         if (step === 'catalogue') return;
         if (installStatus === 'installing') return;
         if (activeDriverNotInstalled && activeCatalogueDriver) {
@@ -2491,19 +2642,19 @@ export const NewConnectionModal = ({
             }
             // The URI embeds credentials, so it may only leave this modal if it can
             // go to the OS keychain. Fail loudly instead of persisting it in plaintext.
-            if (hasConnectionUri && !formData.save_in_keychain) {
+            if (!hasPluginSetup && hasConnectionUri && !formData.save_in_keychain) {
                 setStatus('error');
                 setMessage(t('newConnection.connectionUriRequiresKeychain'));
                 setTestResult('error');
                 return;
             }
-            if (isUriPassthrough && !hasConnectionUri) {
+            if (!hasPluginSetup && isUriPassthrough && !hasConnectionUri) {
                 setStatus('error');
                 setMessage(t('newConnection.connectionUriRequired'));
                 setTestResult('error');
                 return;
             }
-            if (isOptedInMultiDb) {
+            if (!hasPluginSetup && isOptedInMultiDb) {
                 if (!loadAllDatabases && selectedDatabasesState.length === 0) {
                     setStatus('error');
                     setMessage(t('newConnection.noDatabasesSelected'));
@@ -2513,6 +2664,7 @@ export const NewConnectionModal = ({
                     return;
                 }
             } else if (
+                !hasPluginSetup &&
                 !noConnectionRequired &&
                 !singleDatabase &&
                 !databaseField?.hidden &&
@@ -2525,50 +2677,109 @@ export const NewConnectionModal = ({
                 setTestResult('error');
                 return;
             }
-            if (!validateInlineK8sSelection()) return;
-            if (!validateInlineSshSelection()) return;
-            if (!validateInlineSsmSelection()) return;
+            if (!hasPluginSetup) {
+                if (!validateInlineK8sSelection()) return;
+                if (!validateInlineSshSelection()) return;
+                if (!validateInlineSsmSelection()) return;
+            }
 
-            const paramsBase: Partial<ConnectionParams> = {
-                driver,
-                ...formData,
-                port: formData.port != null ? Number(formData.port) : undefined,
-                k8s_port: effectiveK8sPort,
-                database: isOptedInMultiDb
-                    ? loadAllDatabases
-                        ? // "All databases" mode: persisted as an empty database so the
-                          // list is fetched from the server on every connect.
-                          ''
-                        : // A single database selected via the Databases tab collapses to
-                          // a plain string for flat multi-db drivers (MySQL), matching
-                          // how they've always persisted a one-element selection. A
-                          // schema-based multi-db driver (PostgreSQL) must NOT collapse:
-                          // a plain string there is indistinguishable from the
-                          // traditional single-database mode it already had before this
-                          // feature existed, so it always keeps the array shape as the
-                          // opt-in signal — see hasOptedIntoDatabaseSelection.
-                          isFlatMultiDbDriver && selectedDatabasesState.length === 1
-                          ? selectedDatabasesState[0]
-                          : selectedDatabasesState
-                    : singleDatabase
-                      ? typeof formData.database === 'string' && formData.database.trim()
-                          ? formData.database
-                          : driver
-                      : isLocalPathDriver
-                        ? (normalizeLocalDatabasePath(
-                              typeof formData.database === 'string' ||
-                                  Array.isArray(formData.database)
-                                  ? formData.database
-                                  : undefined,
-                          ) ?? formData.database)
-                        : formData.database,
-                // Saved in both modes so editing shows it again; the backend only
-                // sends it while no database is selected. Other drivers never save it.
-                default_database: defaultDatabase || undefined,
-            };
-            const params = withoutBlankSslMode(
-                withInlineK8sPaths(paramsBase, inlinePaths.options),
+            const paramsBase: Partial<ConnectionParams> = hasPluginSetup
+                ? {
+                      // Metadata edits preserve the saved binding without round-tripping
+                      // credentials from the hidden standard connection form.
+                      ...initialConnection?.params,
+                      driver,
+                      mcp_approval_mode: formData.mcp_approval_mode,
+                      // Initialization projects multi-database selections into UI state;
+                      // provider metadata edits must keep the original binding intact.
+                      database: initialConnection?.params.database ?? formData.database,
+                  }
+                : {
+                      driver,
+                      ...formData,
+                      unix_socket_path: socketMode ? formData.unix_socket_path : undefined,
+                      port: formData.port != null ? Number(formData.port) : undefined,
+                      k8s_port: effectiveK8sPort,
+                      database: isOptedInMultiDb
+                          ? loadAllDatabases
+                              ? // "All databases" mode: persisted as an empty database so the
+                                // list is fetched from the server on every connect.
+                                ''
+                              : // A single database selected via the Databases tab collapses to
+                                // a plain string for flat multi-db drivers (MySQL), matching
+                                // how they've always persisted a one-element selection. A
+                                // schema-based multi-db driver (PostgreSQL) must NOT collapse:
+                                // a plain string there is indistinguishable from the
+                                // traditional single-database mode it already had before this
+                                // feature existed, so it always keeps the array shape as the
+                                // opt-in signal — see hasOptedIntoDatabaseSelection.
+                                isFlatMultiDbDriver && selectedDatabasesState.length === 1
+                                ? selectedDatabasesState[0]
+                                : selectedDatabasesState
+                          : singleDatabase
+                            ? typeof formData.database === 'string' && formData.database.trim()
+                                ? formData.database
+                                : driver
+                            : isLocalPathDriver
+                              ? (normalizeLocalDatabasePath(
+                                    typeof formData.database === 'string' ||
+                                        Array.isArray(formData.database)
+                                        ? formData.database
+                                        : undefined,
+                                ) ?? formData.database)
+                              : formData.database,
+                      // Persist the generic driver's optional default; provider edits retain their saved binding above.
+                      default_database: defaultDatabase || undefined,
+                  };
+            if (!hasPluginSetup && !socketMode) {
+                delete paramsBase.unix_socket_path;
+            }
+            let params = (
+                hasPluginSetup
+                    ? paramsBase
+                    : withoutBlankSslMode(withInlineK8sPaths(paramsBase, inlinePaths.options))
             ) as ConnectionParams;
+
+            if (!localAdmin) delete params.mcp_approval_mode;
+
+            const saveAsRollbackState: SaveAsCredentialProfileRollbackState = {
+                createdProfileId: undefined,
+                connectionPersistenceCommitted: false,
+                persistenceOutcomeUncertain: false,
+            };
+            if (pendingSaveAsProfileName) {
+                if (formData.use_iam_auth === true) {
+                    setStatus('error');
+                    setMessage(t('newConnection.saveAsProfileIamUnsupported'));
+                    setTestResult('error');
+                    return;
+                }
+                const pendingValidation = validateCredentialProfileForm(
+                    {
+                        name: pendingSaveAsProfileName,
+                        username: formData.username,
+                        password: formData.password,
+                    },
+                    {requirePassword: true, profiles: credentialProfiles},
+                );
+                if (!pendingValidation.isValid) {
+                    setStatus('error');
+                    setMessage(t(pendingValidation.errorKey!));
+                    setTestResult('error');
+                    return;
+                }
+            }
+
+            params = stripInlineSecretsForCredentialProfile(params);
+            if (!isCredentialProfileLinked(params)) {
+                delete params.credential_profile_id;
+            }
+            if (params.read_only && !supportsReadOnlyQueries(activeDriver?.capabilities)) {
+                setStatus('error');
+                setMessage(t('readOnly.unsupported'));
+                setTestResult('error');
+                return;
+            }
             // Only drivers with capabilities.query_timeout honour the field;
             // drop a stale value so a plugin connection can't save a no-op.
             if (!showsQueryTimeout) {
@@ -2585,6 +2796,8 @@ export const NewConnectionModal = ({
             const loadedEdit = loadedEditRef.current;
             const passwordOnly =
                 initialConnection != null &&
+                !pendingSaveAsProfileName &&
+                !formData.credential_profile_id &&
                 loadedEdit !== null &&
                 Object.keys(pluginSecretChanges).length === 0 &&
                 isPasswordOnlyEdit(loadedEdit, {
@@ -2617,54 +2830,83 @@ export const NewConnectionModal = ({
             setErrorFeedback(null);
             setTestResult(null);
             try {
+                if (pendingSaveAsProfileName) {
+                    const created = await createCredentialProfile(
+                        pendingSaveAsProfileName,
+                        formData.username ?? '',
+                        formData.password ?? '',
+                        client,
+                    );
+                    saveAsRollbackState.createdProfileId = created.id;
+                    params.credential_profile_id = created.id;
+                    params.username = created.username;
+                    params = stripInlineSecretsForCredentialProfile(params);
+                    await loadCredentialProfilesList();
+                }
+
                 let savedConnectionId: string;
                 let persistedInKeychain = params.save_in_keychain;
-                if (initialConnection && passwordOnly) {
-                    await client.call('update_connection_password', {
-                        id: initialConnection.id,
-                        password: formData.password,
-                        expectedRevision: loadedRevisionRef.current,
-                    });
-                    savedConnectionId = initialConnection.id;
-                } else if (initialConnection) {
-                    // An omitted password means "keep the stored one". While a plugin
-                    // hides the password input the empty password is deliberate: it is
-                    // sent as-is so the backend drops the keychain entry too.
-                    if (!params.password?.trim() && !passwordInputHidden) {
-                        delete params.password;
-                    }
-                    if (!params.ssh_password?.trim()) delete params.ssh_password;
-                    const updated = await client.call('update_connection', {
-                        id: initialConnection.id,
-                        name,
-                        params,
-                        pluginSecretChanges,
-                        detectJsonInTextColumns: detectJsonInTextColumns ? true : null,
-                        environment: environment || null,
-                        expectedRevision: loadedRevisionRef.current,
-                    });
-                    persistedInKeychain = updated?.params?.save_in_keychain;
-                    savedConnectionId = initialConnection.id;
-                    await client.call('set_connection_appearance', {
-                        id: initialConnection.id,
-                        appearance: appearancePayload,
-                    });
-                } else {
-                    const saved = await client.call('save_connection', {
-                        name,
-                        params,
-                        pluginSecretChanges,
-                        detectJsonInTextColumns: detectJsonInTextColumns ? true : null,
-                        environment: environment || null,
-                    });
-                    persistedInKeychain = saved.params?.save_in_keychain;
-                    savedConnectionId = saved.id;
-                    if (appearancePayload) {
+                try {
+                    if (initialConnection && passwordOnly) {
+                        await client.call('update_connection_password', {
+                            id: initialConnection.id,
+                            password: formData.password,
+                            expectedRevision: loadedRevisionRef.current,
+                        });
+                        savedConnectionId = initialConnection.id;
+                    } else if (initialConnection) {
+                        // An omitted password means "keep the stored one". While a plugin
+                        // hides the password input the empty password is deliberate: it is
+                        // sent as-is so the backend drops the keychain entry too.
+                        if (
+                            !params.credential_profile_id &&
+                            !params.password?.trim() &&
+                            !passwordInputHidden
+                        ) {
+                            delete params.password;
+                        }
+                        if (!params.ssh_password?.trim()) delete params.ssh_password;
+                        const updated = await client.call('update_connection', {
+                            id: initialConnection.id,
+                            name,
+                            params,
+                            pluginSecretChanges,
+                            detectJsonInTextColumns: detectJsonInTextColumns ? true : null,
+                            environment: environment || null,
+                            expectedRevision: loadedRevisionRef.current,
+                        });
+                        persistedInKeychain = updated?.params?.save_in_keychain;
+                        savedConnectionId = initialConnection.id;
+                        saveAsRollbackState.connectionPersistenceCommitted = true;
                         await client.call('set_connection_appearance', {
-                            id: saved.id,
+                            id: initialConnection.id,
                             appearance: appearancePayload,
                         });
+                    } else {
+                        const saved = await client.call('save_connection', {
+                            name,
+                            params,
+                            pluginSecretChanges,
+                            detectJsonInTextColumns: detectJsonInTextColumns ? true : null,
+                            environment: environment || null,
+                        });
+                        if (!saved?.id?.trim()) {
+                            saveAsRollbackState.persistenceOutcomeUncertain = true;
+                            throw new Error('Connection save returned no id');
+                        }
+                        persistedInKeychain = saved.params?.save_in_keychain;
+                        savedConnectionId = saved.id;
+                        saveAsRollbackState.connectionPersistenceCommitted = true;
+                        if (appearancePayload) {
+                            await client.call('set_connection_appearance', {
+                                id: saved.id,
+                                appearance: appearancePayload,
+                            });
+                        }
                     }
+                } catch (persistErr) {
+                    applySaveAsPersistenceErrorToRollbackState(saveAsRollbackState, persistErr);
+                    throw persistErr;
                 }
 
                 if (!passwordOnly) {
@@ -2695,6 +2937,8 @@ export const NewConnectionModal = ({
 
                 if (onSave) onSave();
                 wasSavedRef.current = true;
+                setPendingSaveAsProfileName(undefined);
+                saveAsRollbackState.createdProfileId = undefined;
 
                 // Delete only paths owned by this save attempt. Paths uploaded by a
                 // superseding session remain tracked for that session's own cleanup.
@@ -2720,6 +2964,12 @@ export const NewConnectionModal = ({
                 setIsPersistencePending(false);
                 handleClose();
             } catch (err) {
+                if (shouldRollbackSaveAsCredentialProfile(saveAsRollbackState)) {
+                    await deleteCredentialProfile(
+                        saveAsRollbackState.createdProfileId!,
+                        client,
+                    ).catch(() => {});
+                }
                 const issue = connectionSaveIssue(err);
                 if (issue && activeActionRef.current === actionId) {
                     // These failures need the user to act: name them instead of a
@@ -2811,6 +3061,10 @@ export const NewConnectionModal = ({
             );
 
             const driverChanged = newDriver !== driver;
+            // The socket field is hidden on Windows (unless the SSH server dials it)
+            // or when a TCP-only tunnel (K8s, SSM) is active, so an imported path
+            // would be saved with no way to see or fix it.
+            const socketFieldAvailable = isSocketEligible(parsedDriver?.capabilities, formData);
             const parsedFields: Partial<ConnectionParams> = {
                 driver: newDriver,
                 host: parsed.host || 'localhost',
@@ -2823,6 +3077,9 @@ export const NewConnectionModal = ({
                 database: parsed.database || '',
                 connection_uri: parsed.connection_uri,
                 connection_uri_in_keychain: false,
+                // `?socket=` switches the form to the socket endpoint; a string
+                // without it goes back to host and port.
+                unix_socket_path: socketFieldAvailable ? parsed.unix_socket_path : undefined,
             };
 
             const importingMysql =
@@ -3118,42 +3375,119 @@ export const NewConnectionModal = ({
                         </div>
                     )}
 
-                    {!isUriPassthrough && (!hostField?.hidden || !portField?.hidden) && (
+                    {/* DataGrip-style endpoint type selector. */}
+                    {canUseSocket && (
                         <div
-                            className={clsx(
-                                'grid gap-3',
-                                !hostField?.hidden && !portField?.hidden
-                                    ? isPostgresDialect
-                                        ? 'grid-cols-4'
-                                        : 'grid-cols-3'
-                                    : 'grid-cols-1',
-                            )}
+                            role="group"
+                            aria-label={`${t('newConnection.host')} / ${t('newConnection.socketPath')}`}
+                            className="grid grid-cols-2 gap-1 p-1 bg-base border border-strong rounded-md"
                         >
-                            {!hostField?.hidden && (
-                                <FieldInput
-                                    className={!portField?.hidden ? 'col-span-2' : undefined}
-                                    label={hostField?.label ?? t('newConnection.host')}
-                                    value={formData.host}
-                                    onChange={(v) => updateField('host', v)}
-                                    placeholder={hostField?.placeholder ?? 'localhost'}
-                                />
+                            <button
+                                type="button"
+                                aria-pressed={!socketMode}
+                                onClick={() => updateField('unix_socket_path', undefined)}
+                                className={clsx(
+                                    'px-3 py-1.5 rounded text-xs font-medium transition-colors',
+                                    !socketMode
+                                        ? 'bg-surface-secondary text-primary shadow-sm'
+                                        : 'text-muted hover:text-secondary hover:bg-surface-secondary/50',
+                                )}
+                            >
+                                {t('newConnection.host')} / {t('newConnection.port')}
+                            </button>
+                            <button
+                                type="button"
+                                aria-pressed={socketMode}
+                                onClick={() =>
+                                    updateField('unix_socket_path', socketPathPlaceholder)
+                                }
+                                className={clsx(
+                                    'px-3 py-1.5 rounded text-xs font-medium transition-colors',
+                                    socketMode
+                                        ? 'bg-surface-secondary text-primary shadow-sm'
+                                        : 'text-muted hover:text-secondary hover:bg-surface-secondary/50',
+                                )}
+                            >
+                                {t('newConnection.socketPath')}
+                            </button>
+                        </div>
+                    )}
+
+                    {/* Unix socket instead of host:port: dialed locally (capability-gated)
+                        or by the SSH server when the tunnel is enabled. */}
+                    {socketMode && (
+                        <div className="flex flex-col gap-1">
+                            <FieldInput
+                                label={t('newConnection.socketPath')}
+                                value={formData.unix_socket_path}
+                                onChange={(v) => updateField('unix_socket_path', v)}
+                                placeholder={socketPathPlaceholder}
+                            />
+                            {socketPathIssue === 'notAbsolute' && (
+                                <p className="text-[10px] text-accent-warning flex items-center gap-1 mt-0.5">
+                                    <AlertCircle size={10} />{' '}
+                                    {t('newConnection.socketPathNotAbsolute')}
+                                </p>
                             )}
-                            {!portField?.hidden && (
-                                <FieldInput
-                                    label={portField?.label ?? t('newConnection.port')}
-                                    value={formData.port}
-                                    onChange={(v) =>
-                                        updateField('port', v === '' ? undefined : Number(v))
-                                    }
-                                    type="number"
-                                    placeholder={
-                                        portField?.placeholder ??
-                                        (driver === 'mysql' ? '3306' : '5432')
-                                    }
-                                />
+                            {socketPathIssue === 'looksLikeDirectory' && (
+                                <p className="text-[10px] text-accent-warning flex items-center gap-1 mt-0.5">
+                                    <AlertCircle size={10} />{' '}
+                                    {t('newConnection.socketPathDirectory')}
+                                </p>
+                            )}
+                            {!socketPathIssue && (
+                                <p className="text-[10px] text-muted mt-0.5">
+                                    {formData.ssh_enabled
+                                        ? usesForwardSocket
+                                            ? t('newConnection.socketPathForwardActive')
+                                            : t('newConnection.socketPathForwardHint')
+                                        : usesLocalSocket
+                                          ? t('newConnection.socketPathActive')
+                                          : t('newConnection.socketPathHint')}
+                                </p>
                             )}
                         </div>
                     )}
+
+                    {/* A Unix socket replaces the database host and port entirely. */}
+                    {!isUriPassthrough &&
+                        !socketMode &&
+                        (!hostField?.hidden || !portField?.hidden) && (
+                            <div
+                                className={clsx(
+                                    'grid gap-3',
+                                    !hostField?.hidden && !portField?.hidden
+                                        ? isPostgresDialect
+                                            ? 'grid-cols-4'
+                                            : 'grid-cols-3'
+                                        : 'grid-cols-1',
+                                )}
+                            >
+                                {!hostField?.hidden && (
+                                    <FieldInput
+                                        className={!portField?.hidden ? 'col-span-2' : undefined}
+                                        label={hostField?.label ?? t('newConnection.host')}
+                                        value={formData.host}
+                                        onChange={(v) => updateField('host', v)}
+                                        placeholder={hostField?.placeholder ?? 'localhost'}
+                                    />
+                                )}
+                                {!portField?.hidden && (
+                                    <FieldInput
+                                        label={portField?.label ?? t('newConnection.port')}
+                                        value={formData.port}
+                                        onChange={(v) =>
+                                            updateField('port', v === '' ? undefined : Number(v))
+                                        }
+                                        type="number"
+                                        placeholder={
+                                            portField?.placeholder ??
+                                            (driver === 'mysql' ? '3306' : '5432')
+                                        }
+                                    />
+                                )}
+                            </div>
+                        )}
 
                     {/* Plugin-owned extra connection fields (opaque `extra` map) */}
                     <SlotAnchor
@@ -3166,6 +3500,30 @@ export const NewConnectionModal = ({
                         <p className="text-xs text-muted">{t('serviceQuery.saveBeforeAuth')}</p>
                     )}
 
+                    {!credentialFieldsHidden && !isUriPassthrough && (
+                        <CredentialProfileConnectionFields
+                            profiles={credentialProfiles}
+                            credentialProfileId={formData.credential_profile_id}
+                            username={formData.username ?? ''}
+                            password={formData.password ?? ''}
+                            useIamAuth={formData.use_iam_auth === true}
+                            onCredentialProfileChange={(next) => {
+                                setPasswordDirty(false);
+                                setFormData((previous) => {
+                                    const merged = {...previous, ...next};
+                                    if (next.credential_profile_id === undefined) {
+                                        delete merged.credential_profile_id;
+                                    }
+                                    return merged;
+                                });
+                            }}
+                            onManageProfiles={() => setIsCredentialProfilesModalOpen(true)}
+                            canManageProfiles={localAdmin}
+                            pendingSaveAsProfileName={pendingSaveAsProfileName}
+                            onPendingSaveAsProfileNameChange={setPendingSaveAsProfileName}
+                        />
+                    )}
+
                     {/* User + Password (a plugin may hide them via the extra_fields
               slot or per field through its manifest `connection_fields`; the slot
               can also hide the password input alone) */}
@@ -3174,7 +3532,14 @@ export const NewConnectionModal = ({
                             <div
                                 className={clsx(
                                     'grid gap-3',
-                                    !passwordHidden && !isUriPassthrough && !usernameField?.hidden
+                                    shouldShowDatabasePasswordField({
+                                        credentialProfileId: formData.credential_profile_id,
+                                        credentialFieldsHidden,
+                                        passwordFieldHidden: passwordHidden,
+                                        useIamAuth: formData.use_iam_auth === true,
+                                    }) &&
+                                        !isUriPassthrough &&
+                                        !usernameField?.hidden
                                         ? 'grid-cols-2'
                                         : 'grid-cols-1',
                                 )}
@@ -3184,13 +3549,22 @@ export const NewConnectionModal = ({
                                         label={usernameField?.label ?? t('newConnection.username')}
                                         value={formData.username}
                                         onChange={(v) => updateField('username', v)}
+                                        readOnly={shouldLockUsernameToProfile({
+                                            credentialProfileId: formData.credential_profile_id,
+                                            credentialFieldsHidden,
+                                        })}
                                         placeholder={
                                             usernameField?.placeholder ??
                                             t('newConnection.usernamePlaceholder')
                                         }
                                     />
                                 )}
-                                {!passwordHidden && (
+                                {shouldShowDatabasePasswordField({
+                                    credentialProfileId: formData.credential_profile_id,
+                                    credentialFieldsHidden,
+                                    passwordFieldHidden: passwordHidden,
+                                    useIamAuth: formData.use_iam_auth === true,
+                                }) && (
                                     <FieldInput
                                         label={passwordField?.label ?? t('newConnection.password')}
                                         value={formData.password}
@@ -3202,7 +3576,8 @@ export const NewConnectionModal = ({
                                         placeholder={
                                             initialConnection &&
                                             !passwordDirty &&
-                                            !formData.password
+                                            !formData.password &&
+                                            !formData.credential_profile_id
                                                 ? '••••••••'
                                                 : (passwordField?.placeholder ??
                                                   t('newConnection.passwordPlaceholder'))
@@ -3230,7 +3605,9 @@ export const NewConnectionModal = ({
                                             onClick={() => {
                                                 void loadDatabases();
                                             }}
-                                            disabled={loadingDatabases || !formData.host}
+                                            disabled={
+                                                loadingDatabases || (!formData.host && !usesSocket)
+                                            }
                                             className="flex items-center gap-1 text-xs text-accent disabled:text-muted disabled:cursor-not-allowed transition-colors"
                                         >
                                             {loadingDatabases ? (
@@ -3405,9 +3782,45 @@ export const NewConnectionModal = ({
         </div>
     ) : null;
 
+    const mcpApprovalField = localAdmin && (
+        <McpApprovalSelect
+            value={formData.mcp_approval_mode}
+            globalMode={settings.mcpApprovalMode}
+            readOnly={formData.read_only === true || activeDriver?.capabilities.readonly === true}
+            onChange={(mode) => updateField('mcp_approval_mode', mode)}
+        />
+    );
+
     // ── rendered Advanced tab content (driver-specific options + startup SQL) ──
     const advancedTabContent = (
         <div className="space-y-4">
+            <div className="space-y-1">
+                <label className="flex items-center gap-2.5 text-sm text-secondary">
+                    <input
+                        type="checkbox"
+                        checked={
+                            formData.read_only === true ||
+                            activeDriver?.capabilities.readonly === true
+                        }
+                        disabled={
+                            activeDriver?.capabilities.readonly === true ||
+                            (!formData.read_only &&
+                                !supportsReadOnlyQueries(activeDriver?.capabilities))
+                        }
+                        onChange={(event) => updateField('read_only', event.target.checked)}
+                        className="accent-accent-primary focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    />
+                    {t('readOnly.label')}
+                </label>
+                <p className="text-xs text-muted">
+                    {t(
+                        supportsReadOnlyQueries(activeDriver?.capabilities)
+                            ? 'readOnly.description'
+                            : 'readOnly.unsupported',
+                    )}
+                </p>
+            </div>
+            {mcpApprovalField}
             {/* MySQL: PIPES_AS_CONCAT compatibility (Vitess/PlanetScale) */}
             {driver === 'mysql' && (
                 <div className="flex flex-col gap-1">
@@ -3457,6 +3870,7 @@ export const NewConnectionModal = ({
                             placeholder: t('newConnection.startupScriptPlaceholder', {
                                 defaultValue: "SELECT set_config('app.bypass_rls', 'on', false);",
                             }),
+                            minimap: {enabled: false},
                         }}
                     />
                 </div>
@@ -3642,7 +4056,7 @@ export const NewConnectionModal = ({
                             onClick={() => {
                                 void loadDatabases();
                             }}
-                            disabled={loadingDatabases || !formData.host}
+                            disabled={loadingDatabases || (!formData.host && !usesSocket)}
                             className="flex items-center gap-1 text-xs text-accent disabled:text-muted disabled:cursor-not-allowed transition-colors shrink-0"
                         >
                             {loadingDatabases ? (
@@ -4243,6 +4657,23 @@ export const NewConnectionModal = ({
                                     searchable={false}
                                 />
                             </div>
+                            {formData.ssh_connection_id && (
+                                <div className="space-y-1">
+                                    <FieldInput
+                                        label={t('newConnection.sshUserOverride')}
+                                        value={formData.ssh_user}
+                                        onChange={(v) => updateSshField('ssh_user', v || undefined)}
+                                        placeholder={
+                                            sshConnections.find(
+                                                (conn) => conn.id === formData.ssh_connection_id,
+                                            )?.user || 'user'
+                                        }
+                                    />
+                                    <p className="text-[11px] text-muted">
+                                        {t('newConnection.sshUserOverrideHint')}
+                                    </p>
+                                </div>
+                            )}
                             <button
                                 type="button"
                                 onClick={() => setIsSshModalOpen(true)}
@@ -4797,6 +5228,10 @@ export const NewConnectionModal = ({
                                 defaultValue: 'Install driver',
                             })}
                         </h2>
+                    ) : step === 'form' && isNewPluginSetup ? (
+                        <h2 className="flex-1 truncate text-base font-semibold text-primary">
+                            {activeDriver?.name ?? driver}
+                        </h2>
                     ) : step === 'form' ? (
                         <>
                             <div
@@ -4837,7 +5272,7 @@ export const NewConnectionModal = ({
                         </h2>
                     )}
 
-                    {step === 'form' && !activeDriverNotInstalled && (
+                    {step === 'form' && !activeDriverNotInstalled && !isNewPluginSetup && (
                         <>
                             <EnvironmentSelect value={environment} onChange={setEnvironment} />
                             <span className="text-xs text-muted bg-surface-secondary px-2 py-0.5 rounded-full font-medium capitalize">
@@ -4992,159 +5427,189 @@ export const NewConnectionModal = ({
                         </div>
 
                         {/* Tab bar */}
-                        <div className="relative">
-                            <div
-                                ref={tabBarRef}
-                                onScroll={updateTabFade}
-                                style={{
-                                    maskImage:
-                                        tabFade.left || tabFade.right
-                                            ? `linear-gradient(to right, ${tabFade.left ? 'transparent' : 'black'}, black 28px, black calc(100% - 28px), ${tabFade.right ? 'transparent' : 'black'})`
-                                            : undefined,
-                                    WebkitMaskImage:
-                                        tabFade.left || tabFade.right
-                                            ? `linear-gradient(to right, ${tabFade.left ? 'transparent' : 'black'}, black 28px, black calc(100% - 28px), ${tabFade.right ? 'transparent' : 'black'})`
-                                            : undefined,
-                                }}
-                                className="flex items-center border-b border-default px-5 bg-base/50 overflow-x-auto no-scrollbar scroll-smooth"
-                            >
-                                {(
-                                    [
-                                        {
-                                            id: 'general',
-                                            label: t('newConnection.general', {
-                                                defaultValue: 'General',
-                                            }),
-                                        },
-                                        ...(isOptedInMultiDb
-                                            ? [
-                                                  {
-                                                      id: 'databases',
-                                                      label: t('newConnection.selectDatabases'),
-                                                  },
-                                              ]
-                                            : []),
-                                        ...(activeDriver?.capabilities?.supports_ssl &&
-                                        isNetworkDriver
-                                            ? [{id: 'ssl', label: 'SSL'}]
-                                            : []),
-                                        ...(isNetworkDriver ? [{id: 'ssh', label: 'SSH'}] : []),
-                                        ...(isNetworkDriver
-                                            ? [{id: 'k8s', label: 'Kubernetes'}]
-                                            : []),
-                                        ...(isNetworkDriver ? [{id: 'ssm', label: 'AWS SSM'}] : []),
-                                        {
-                                            id: 'advanced',
-                                            label: t('newConnection.advanced', {
-                                                defaultValue: 'Advanced',
-                                            }),
-                                        },
-                                        {
-                                            id: 'appearance',
-                                            label: t('newConnection.appearance', {
-                                                defaultValue: 'Appearance',
-                                            }),
-                                        },
-                                        // Masking overrides are keyed by the saved connection id,
-                                        // so the Privacy tab only exists when editing.
-                                        ...(isEditing
-                                            ? [{id: 'privacy', label: t('settings.privacy')}]
-                                            : []),
-                                    ] as {
-                                        id:
-                                            | 'general'
-                                            | 'databases'
-                                            | 'ssh'
-                                            | 'ssl'
-                                            | 'k8s'
-                                            | 'ssm'
-                                            | 'advanced'
-                                            | 'appearance'
-                                            | 'privacy';
-                                        label: string;
-                                    }[]
-                                ).map((tab) => (
+                        {!isNewPluginSetup && (
+                            <div className="relative">
+                                <div
+                                    ref={tabBarRef}
+                                    onScroll={updateTabFade}
+                                    style={{
+                                        maskImage:
+                                            tabFade.left || tabFade.right
+                                                ? `linear-gradient(to right, ${tabFade.left ? 'transparent' : 'black'}, black 28px, black calc(100% - 28px), ${tabFade.right ? 'transparent' : 'black'})`
+                                                : undefined,
+                                        WebkitMaskImage:
+                                            tabFade.left || tabFade.right
+                                                ? `linear-gradient(to right, ${tabFade.left ? 'transparent' : 'black'}, black 28px, black calc(100% - 28px), ${tabFade.right ? 'transparent' : 'black'})`
+                                                : undefined,
+                                    }}
+                                    className="flex items-center border-b border-default px-5 bg-base/50 overflow-x-auto no-scrollbar scroll-smooth"
+                                >
+                                    {(
+                                        [
+                                            {
+                                                id: 'general',
+                                                label: t('newConnection.general', {
+                                                    defaultValue: 'General',
+                                                }),
+                                            },
+                                            ...(isOptedInMultiDb
+                                                ? [
+                                                      {
+                                                          id: 'databases',
+                                                          label: t('newConnection.selectDatabases'),
+                                                      },
+                                                  ]
+                                                : []),
+                                            ...(activeDriver?.capabilities?.supports_ssl &&
+                                            isNetworkDriver
+                                                ? [{id: 'ssl', label: 'SSL'}]
+                                                : []),
+                                            ...(isNetworkDriver ? [{id: 'ssh', label: 'SSH'}] : []),
+                                            ...(isNetworkDriver
+                                                ? [{id: 'k8s', label: 'Kubernetes'}]
+                                                : []),
+                                            ...(isNetworkDriver
+                                                ? [{id: 'ssm', label: 'AWS SSM'}]
+                                                : []),
+                                            {
+                                                id: 'advanced',
+                                                label: t('newConnection.advanced', {
+                                                    defaultValue: 'Advanced',
+                                                }),
+                                            },
+                                            {
+                                                id: 'appearance',
+                                                label: t('newConnection.appearance', {
+                                                    defaultValue: 'Appearance',
+                                                }),
+                                            },
+                                            // Masking overrides are keyed by the saved connection id,
+                                            // so the Privacy tab only exists when editing.
+                                            ...(isEditing
+                                                ? [{id: 'privacy', label: t('settings.privacy')}]
+                                                : []),
+                                        ] as {
+                                            id:
+                                                | 'general'
+                                                | 'databases'
+                                                | 'ssh'
+                                                | 'ssl'
+                                                | 'k8s'
+                                                | 'ssm'
+                                                | 'advanced'
+                                                | 'appearance'
+                                                | 'privacy';
+                                            label: string;
+                                        }[]
+                                    )
+                                        .filter(
+                                            (tab) =>
+                                                !hasPluginSetup ||
+                                                ['general', 'appearance', 'privacy'].includes(
+                                                    tab.id,
+                                                ) ||
+                                                (tab.id === 'advanced' && localAdmin),
+                                        )
+                                        .map((tab) => (
+                                            <button
+                                                key={tab.id}
+                                                data-active={activeTab === tab.id}
+                                                onClick={() => setActiveTab(tab.id)}
+                                                className={clsx(
+                                                    'cursor-pointer flex-shrink-0 whitespace-nowrap px-4 py-2.5 text-xs font-semibold uppercase tracking-wider transition-colors border-b-2 -mb-px',
+                                                    activeTab === tab.id
+                                                        ? 'border-accent-primary text-accent'
+                                                        : 'border-transparent text-muted hover:text-secondary',
+                                                )}
+                                            >
+                                                {tab.label}
+                                                {tab.id === 'databases' &&
+                                                    !loadAllDatabases &&
+                                                    selectedDatabasesState.length > 0 && (
+                                                        <span className="ml-1.5 text-[9px] bg-accent-primary/20 text-accent px-1.5 py-0.5 rounded-full">
+                                                            {selectedDatabasesState.length}
+                                                        </span>
+                                                    )}
+                                                {tab.id === 'databases' &&
+                                                    databasesTabError &&
+                                                    selectedDatabasesState.length === 0 && (
+                                                        <span className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-accent-error" />
+                                                    )}
+                                                {tab.id === 'ssh' && sshTabError && (
+                                                    <span className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-accent-error" />
+                                                )}
+                                            </button>
+                                        ))}
+                                </div>
+                                {tabFade.left && (
                                     <button
-                                        key={tab.id}
-                                        data-active={activeTab === tab.id}
-                                        onClick={() => setActiveTab(tab.id)}
-                                        className={clsx(
-                                            'cursor-pointer flex-shrink-0 whitespace-nowrap px-4 py-2.5 text-xs font-semibold uppercase tracking-wider transition-colors border-b-2 -mb-px',
-                                            activeTab === tab.id
-                                                ? 'border-accent-primary text-accent'
-                                                : 'border-transparent text-muted hover:text-secondary',
-                                        )}
+                                        type="button"
+                                        aria-label={t('newConnection.scrollTabsLeft', {
+                                            defaultValue: 'Scroll tabs left',
+                                        })}
+                                        onClick={() => scrollTabs(-1)}
+                                        className="absolute left-1 top-1/2 -translate-y-1/2 z-10 flex items-center justify-center w-6 h-6 rounded-full bg-elevated text-muted shadow ring-1 ring-default hover:text-primary transition-colors"
                                     >
-                                        {tab.label}
-                                        {tab.id === 'databases' &&
-                                            !loadAllDatabases &&
-                                            selectedDatabasesState.length > 0 && (
-                                                <span className="ml-1.5 text-[9px] bg-accent-primary/20 text-accent px-1.5 py-0.5 rounded-full">
-                                                    {selectedDatabasesState.length}
-                                                </span>
-                                            )}
-                                        {tab.id === 'databases' &&
-                                            databasesTabError &&
-                                            selectedDatabasesState.length === 0 && (
-                                                <span className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-accent-error" />
-                                            )}
-                                        {tab.id === 'ssh' && sshTabError && (
-                                            <span className="ml-1.5 inline-block w-1.5 h-1.5 rounded-full bg-accent-error" />
-                                        )}
+                                        <ChevronLeft size={14} />
                                     </button>
-                                ))}
+                                )}
+                                {tabFade.right && (
+                                    <button
+                                        type="button"
+                                        aria-label={t('newConnection.scrollTabsRight', {
+                                            defaultValue: 'Scroll tabs right',
+                                        })}
+                                        onClick={() => scrollTabs(1)}
+                                        className="absolute right-1 top-1/2 -translate-y-1/2 z-10 flex items-center justify-center w-6 h-6 rounded-full bg-elevated text-muted shadow ring-1 ring-default hover:text-primary transition-colors"
+                                    >
+                                        <ChevronRight size={14} />
+                                    </button>
+                                )}
                             </div>
-                            {tabFade.left && (
-                                <button
-                                    type="button"
-                                    aria-label={t('newConnection.scrollTabsLeft', {
-                                        defaultValue: 'Scroll tabs left',
-                                    })}
-                                    onClick={() => scrollTabs(-1)}
-                                    className="absolute left-1 top-1/2 -translate-y-1/2 z-10 flex items-center justify-center w-6 h-6 rounded-full bg-elevated text-muted shadow ring-1 ring-default hover:text-primary transition-colors"
-                                >
-                                    <ChevronLeft size={14} />
-                                </button>
-                            )}
-                            {tabFade.right && (
-                                <button
-                                    type="button"
-                                    aria-label={t('newConnection.scrollTabsRight', {
-                                        defaultValue: 'Scroll tabs right',
-                                    })}
-                                    onClick={() => scrollTabs(1)}
-                                    className="absolute right-1 top-1/2 -translate-y-1/2 z-10 flex items-center justify-center w-6 h-6 rounded-full bg-elevated text-muted shadow ring-1 ring-default hover:text-primary transition-colors"
-                                >
-                                    <ChevronRight size={14} />
-                                </button>
-                            )}
-                        </div>
+                        )}
 
                         {/* Tab content */}
                         <div className="flex-1 overflow-y-auto p-5">
-                            {activeTab === 'general'
-                                ? generalTabContent
-                                : activeTab === 'databases'
-                                  ? databasesTabContent
-                                  : activeTab === 'ssl'
-                                    ? sslTabContent
-                                    : activeTab === 'k8s'
-                                      ? k8sTabContent
-                                      : activeTab === 'ssm'
-                                        ? ssmTabContent
-                                        : activeTab === 'ssh'
-                                          ? sshTabContent
-                                          : activeTab === 'advanced'
-                                            ? advancedTabContent
-                                            : activeTab === 'privacy'
-                                              ? privacyTabContent
-                                              : appearanceTabContent}
+                            {hasPluginSetup && (isNewPluginSetup || activeTab === 'general') ? (
+                                <SlotAnchor
+                                    name="connection-modal.setup"
+                                    context={setupSlotContext}
+                                    pluginId={driver}
+                                    fallback={
+                                        <p role="status" className="text-sm text-secondary">
+                                            {t('pluginWorkspace.unavailable')}
+                                        </p>
+                                    }
+                                />
+                            ) : activeTab === 'general' ? (
+                                generalTabContent
+                            ) : activeTab === 'databases' ? (
+                                databasesTabContent
+                            ) : activeTab === 'ssl' ? (
+                                sslTabContent
+                            ) : activeTab === 'k8s' ? (
+                                k8sTabContent
+                            ) : activeTab === 'ssm' ? (
+                                ssmTabContent
+                            ) : activeTab === 'ssh' ? (
+                                sshTabContent
+                            ) : activeTab === 'advanced' ? (
+                                hasPluginSetup ? (
+                                    mcpApprovalField
+                                ) : (
+                                    advancedTabContent
+                                )
+                            ) : activeTab === 'privacy' ? (
+                                privacyTabContent
+                            ) : (
+                                appearanceTabContent
+                            )}
                         </div>
                     </div>
                 )}
 
                 {/* ── Footer: test status + actions (form step only) ── */}
-                {step === 'form' && !activeDriverNotInstalled && (
+                {step === 'form' && !activeDriverNotInstalled && !isNewPluginSetup && (
                     <div className="border-t border-default bg-base">
                         {saveIssue && (
                             <div
@@ -5219,31 +5684,35 @@ export const NewConnectionModal = ({
                         )}
                         <div className="px-5 py-3 flex items-center gap-3">
                             {/* Test button */}
-                            <button
-                                onClick={testConnection}
-                                disabled={
-                                    isActionPending || status === 'testing' || status === 'saving'
-                                }
-                                className={clsx(
-                                    'flex items-center gap-2 px-3 py-1.5 rounded-md border text-sm font-medium transition-colors disabled:opacity-50',
-                                    testResult === 'success'
-                                        ? 'border-accent-success/50 bg-accent-success/10 text-accent-success'
-                                        : testResult === 'error'
-                                          ? 'border-accent-error/50 bg-accent-error/10 text-accent-error'
-                                          : 'border-strong bg-elevated text-secondary hover:text-primary hover:bg-surface-secondary',
-                                )}
-                            >
-                                {status === 'testing' ? (
-                                    <Loader2 size={14} className="animate-spin" />
-                                ) : testResult === 'success' ? (
-                                    <Check size={14} />
-                                ) : testResult === 'error' ? (
-                                    <XCircle size={14} />
-                                ) : (
-                                    <Plug size={14} />
-                                )}
-                                {t('newConnection.testConnection')}
-                            </button>
+                            {!hasPluginSetup && (
+                                <button
+                                    onClick={testConnection}
+                                    disabled={
+                                        isActionPending ||
+                                        status === 'testing' ||
+                                        status === 'saving'
+                                    }
+                                    className={clsx(
+                                        'flex items-center gap-2 px-3 py-1.5 rounded-md border text-sm font-medium transition-colors disabled:opacity-50',
+                                        testResult === 'success'
+                                            ? 'border-accent-success/50 bg-accent-success/10 text-accent-success'
+                                            : testResult === 'error'
+                                              ? 'border-accent-error/50 bg-accent-error/10 text-accent-error'
+                                              : 'border-strong bg-elevated text-secondary hover:text-primary hover:bg-surface-secondary',
+                                    )}
+                                >
+                                    {status === 'testing' ? (
+                                        <Loader2 size={14} className="animate-spin" />
+                                    ) : testResult === 'success' ? (
+                                        <Check size={14} />
+                                    ) : testResult === 'error' ? (
+                                        <XCircle size={14} />
+                                    ) : (
+                                        <Plug size={14} />
+                                    )}
+                                    {t('newConnection.testConnection')}
+                                </button>
+                            )}
 
                             {/* Stop button (only while a test is running) */}
                             {status === 'testing' && (
@@ -5337,6 +5806,16 @@ export const NewConnectionModal = ({
                     await loadSshConnectionsList();
                 }}
             />
+            {localAdmin && (
+                <CredentialProfilesModal
+                    isOpen={isCredentialProfilesModalOpen}
+                    onClose={async () => {
+                        setIsCredentialProfilesModalOpen(false);
+                        await loadCredentialProfilesList();
+                    }}
+                    onProfilesChanged={() => void loadCredentialProfilesList()}
+                />
+            )}
             <K8sConnectionsModal
                 isOpen={isK8sModalOpen}
                 onClose={async () => {

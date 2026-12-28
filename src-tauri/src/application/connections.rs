@@ -1,10 +1,12 @@
 #[path = "connection_secret_writes.rs"]
 mod connection_secret_writes;
-use connection_secret_writes::SecretWrites;
+#[path = "connection_provisioning.rs"]
+pub mod provisioning;
+pub(crate) use connection_secret_writes::SecretWrites;
 
 use crate::models::{
-    ConnectionAppearance, ConnectionGroup, ConnectionParams, ConnectionsFile, SavedConnection,
-    TestConnectionRequest,
+    ConnectionAppearance, ConnectionGroup, ConnectionParams, ConnectionsFile, CredentialProfile,
+    SavedConnection, TestConnectionRequest,
 };
 use crate::plugin_secrets::PluginSecretChanges;
 use crate::runtime::{state::ApplicationState, RuntimeContext};
@@ -23,6 +25,8 @@ const DB_SECRET_SUFFIX: &str = "db";
 const SSH_SECRET_SUFFIX: &str = "ssh";
 const SSH_PASSPHRASE_SUFFIX: &str = "ssh_passphrase";
 const CONNECTION_URI_SUFFIX: &str = "connection_uri";
+pub(crate) const DUPLICATE_APPROVAL_REQUIRES_ADMIN: &str =
+    "Copying a connection with an MCP query approval override requires local administrator authorization";
 
 #[derive(Debug)]
 pub enum ConnectionCommand {
@@ -61,6 +65,7 @@ pub enum ConnectionCommand {
     },
     DuplicateConnection {
         id: String,
+        allow_approval_override: bool,
     },
     SetConnectionAppearance {
         id: String,
@@ -124,6 +129,21 @@ pub enum ConnectionCommand {
         connection_id: String,
         tag_ids: Vec<String>,
     },
+    ListCredentialProfiles,
+    CreateCredentialProfile {
+        name: String,
+        username: String,
+        password: String,
+    },
+    UpdateCredentialProfile {
+        id: String,
+        name: String,
+        username: String,
+        password: Option<String>,
+    },
+    DeleteCredentialProfile {
+        id: String,
+    },
     GetRegisteredDrivers,
     GetDriverManifest {
         driver_id: String,
@@ -141,8 +161,18 @@ pub enum ConnectionCommand {
     ListDatabases {
         request: TestConnectionRequest,
     },
+    /// Validates a saved connection by id with its stored parameters. Unlike
+    /// `TestConnection` it accepts no caller-supplied parameters.
+    OpenSavedConnection {
+        connection_id: String,
+    },
     CreateSqliteDatabase {
         path: String,
+    },
+    OpenDataFile {
+        source: crate::application::data_files::DataFileSource,
+        /// Name for the workspace connection when this call creates it.
+        workspace_name: String,
     },
 }
 
@@ -165,8 +195,7 @@ pub async fn execute_for_session(
             connection_id,
             databases,
         } => {
-            set_selected_databases(runtime, &connection_id, databases).await?;
-            state.connection_cache.invalidate();
+            set_selected_databases(runtime, state, &connection_id, databases).await?;
             Ok(Value::Null)
         }
         ConnectionCommand::GetConnections => {
@@ -240,19 +269,17 @@ pub async fn execute_for_session(
             delete_connection(runtime, state, &id)?;
             Ok(Value::Null)
         }
-        ConnectionCommand::DuplicateConnection { id } => {
-            json(duplicate_connection(runtime, state, &id)?)
-        }
+        ConnectionCommand::DuplicateConnection {
+            id,
+            allow_approval_override,
+        } => json(duplicate_connection(
+            runtime,
+            state,
+            &id,
+            allow_approval_override,
+        )?),
         ConnectionCommand::SetConnectionAppearance { id, appearance } => {
-            update_file(runtime, state, |file| {
-                let connection = file
-                    .connections
-                    .iter_mut()
-                    .find(|connection| connection.id == id)
-                    .ok_or_else(|| "Connection not found".to_string())?;
-                connection.appearance = appearance;
-                Ok(())
-            })?;
+            set_connection_appearance(runtime, state, &id, appearance)?;
             Ok(Value::Null)
         }
         ConnectionCommand::SaveConnectionIcon {
@@ -315,29 +342,42 @@ pub async fn execute_for_session(
         }
         ConnectionCommand::ListConnectionTags => json(load_file(runtime)?.tags),
         ConnectionCommand::CreateConnectionTag { name, color } => {
-            json(update_file(runtime, state, |file| {
-                crate::connection_tags::create_tag_impl(file, &name, &color)
-            })?)
+            json(create_connection_tag(runtime, state, name, color)?)
         }
         ConnectionCommand::UpdateConnectionTag { id, name, color } => {
-            update_file(runtime, state, |file| {
-                crate::connection_tags::update_tag_impl(file, &id, &name, &color)
-            })?;
+            update_connection_tag(runtime, state, &id, name, color)?;
             Ok(Value::Null)
         }
         ConnectionCommand::DeleteConnectionTag { id } => {
-            update_file(runtime, state, |file| {
-                crate::connection_tags::delete_tag_impl(file, &id)
-            })?;
+            delete_connection_tag(runtime, state, &id)?;
             Ok(Value::Null)
         }
         ConnectionCommand::SetConnectionTags {
             connection_id,
             tag_ids,
         } => {
-            update_file(runtime, state, |file| {
-                crate::connection_tags::set_connection_tags_impl(file, &connection_id, &tag_ids)
-            })?;
+            set_connection_tags(runtime, state, &connection_id, tag_ids)?;
+            Ok(Value::Null)
+        }
+        ConnectionCommand::ListCredentialProfiles => json(load_file(runtime)?.credential_profiles),
+        ConnectionCommand::CreateCredentialProfile {
+            name,
+            username,
+            password,
+        } => json(create_credential_profile(
+            runtime, state, name, username, password,
+        )?),
+        ConnectionCommand::UpdateCredentialProfile {
+            id,
+            name,
+            username,
+            password,
+        } => {
+            update_credential_profile(runtime, state, id, name, username, password)?;
+            Ok(Value::Null)
+        }
+        ConnectionCommand::DeleteCredentialProfile { id } => {
+            delete_credential_profile(runtime, state, id)?;
             Ok(Value::Null)
         }
         ConnectionCommand::GetRegisteredDrivers => {
@@ -371,9 +411,16 @@ pub async fn execute_for_session(
         ConnectionCommand::ListDatabases { request } => {
             json(list_databases(runtime, session_id, request).await?)
         }
+        ConnectionCommand::OpenSavedConnection { connection_id } => {
+            json(open_saved_connection(runtime, session_id, connection_id).await?)
+        }
         ConnectionCommand::CreateSqliteDatabase { path } => {
             json(create_sqlite_database(runtime, state, path).await?)
         }
+        ConnectionCommand::OpenDataFile {
+            source,
+            workspace_name,
+        } => json(open_data_file(runtime, state, source, workspace_name).await?),
     }
 }
 
@@ -400,16 +447,74 @@ pub(crate) fn resolve_saved_connection_params(
     session_id: Option<Uuid>,
     connection_id: &str,
 ) -> Result<(String, ConnectionParams), String> {
-    let saved = find_connection(&load_file(runtime)?, connection_id)?;
+    let file = load_file(runtime)?;
+    let saved = find_connection(&file, connection_id)?;
     let driver_id = saved.params.driver.clone();
     let plugin_secrets = load_plugin_secrets(runtime, &saved);
     let mut params = saved.params;
+    super::read_only::prepare_params(&mut params);
     restore_secrets_for_connect(runtime, connection_id, &mut params)?;
+    apply_credential_profile(runtime, &file, &mut params)?;
     params.extra.extend(plugin_secrets);
     params.connection_id = Some(connection_id.to_string());
     let params =
         crate::application::tunnels::resolve_connection_params(runtime, &params, session_id)?;
     Ok((driver_id, params))
+}
+
+/// Every credential value the instance holds for its saved connections and SSH
+/// profiles, for scrubbing error text and events bound for a browser. Keychain
+/// read failures are skipped: a secret that cannot be read cannot be leaked by
+/// this process either.
+pub fn collect_secret_values(runtime: &RuntimeContext) -> Result<Vec<String>, String> {
+    let file = load_file(runtime)?;
+    let mut values = Vec::new();
+    for connection in &file.connections {
+        let plugin_secrets = load_plugin_secrets(runtime, connection);
+        let mut params = connection.params.clone();
+        let _ = restore_secrets(runtime, &connection.id, &mut params);
+        values.extend(
+            [
+                params.password,
+                params.connection_uri,
+                params.ssh_password,
+                params.ssh_key_passphrase,
+                params.socks5_proxy_password,
+                params
+                    .proxy
+                    .and_then(|proxy| proxy.endpoint)
+                    .and_then(|endpoint| endpoint.password),
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        values.extend(plugin_secrets.into_values());
+    }
+    // Shared profile passwords are connection credentials too. A profile-linked
+    // connection does not keep its own copy, so the redactor has to read them here.
+    // One unreadable profile must not drop the secrets already collected.
+    for profile in &file.credential_profiles {
+        let password = runtime
+            .secrets
+            .get(&profile_db_secret_account(&profile.id))
+            .ok()
+            .flatten()
+            .filter(|password| !password.is_empty());
+        if let Some(password) = password {
+            values.push(password);
+        }
+    }
+    if let Ok(profiles) = crate::application::tunnels::get_ssh_connections(runtime, true) {
+        for profile in profiles {
+            values.extend(
+                [profile.password, profile.key_passphrase]
+                    .into_iter()
+                    .flatten(),
+            );
+        }
+    }
+    values.retain(|value| !value.is_empty());
+    Ok(values)
 }
 
 pub fn store_icon_upload(
@@ -473,38 +578,46 @@ pub fn resolve_icon_asset(data_dir: &Path, relative_path: &str) -> Result<PathBu
 }
 
 fn load_file(runtime: &RuntimeContext) -> Result<ConnectionsFile, String> {
+    let file =
+        crate::persistence::load_connections_file(&runtime.paths.connections_file())?;
+    #[cfg(test)]
+    connections_file_read_hooks::fire_after_connections_read_hook();
+    Ok(file)
+}
+
+/// Peek at the connections file without firing the test-only after-read hook.
+fn load_connections_snapshot(runtime: &RuntimeContext) -> Result<ConnectionsFile, String> {
     crate::persistence::load_connections_file(&runtime.paths.connections_file())
 }
 
-fn update_file<T>(
+/// Applies `modify` to `connections.json` under the same exclusive lock as
+/// delete and import, then drops the cached connection list.
+///
+/// `modify` records its keychain changes in the [`SecretWrites`] it receives.
+/// On a `modify` error, or when writing the file fails, those changes are
+/// rolled back before the lock is released, so a concurrent import or delete
+/// can never interleave with them. `modify` must not call [`load_file`]: the
+/// lock is not reentrant.
+fn modify_connections_file<T>(
     runtime: &RuntimeContext,
     state: &Arc<ApplicationState>,
-    mutation: impl FnOnce(&mut ConnectionsFile) -> Result<T, String>,
+    modify: impl FnOnce(&mut ConnectionsFile, &mut SecretWrites) -> Result<T, String>,
 ) -> Result<T, String> {
-    let result =
-        crate::persistence::update_connections_file(&runtime.paths.connections_file(), mutation);
-    state.connection_cache.invalidate();
-    result
-}
-
-/// Locked read-modify-write whose keychain changes are undone when the
-/// mutation or the file replacement fails. When a secret cannot be restored
-/// the error says the connection needs recovery instead.
-fn update_file_with_secrets<T>(
-    runtime: &RuntimeContext,
-    state: &Arc<ApplicationState>,
-    connection_id: &str,
-    writes: &RefCell<SecretWrites>,
-    mutation: impl FnOnce(&mut ConnectionsFile) -> Result<T, String>,
-) -> Result<T, String> {
+    let writes = RefCell::new(SecretWrites::default());
     let result = crate::persistence::update_connections_file_guarded(
         &runtime.paths.connections_file(),
-        mutation,
+        |file| {
+            #[cfg(test)]
+            connections_file_read_hooks::fire_after_connections_read_hook();
+            modify(file, &mut writes.borrow_mut())
+        },
         |error| {
-            if writes.borrow_mut().rollback(runtime) {
+            let mut writes = writes.borrow_mut();
+            let connection_ids = writes.connection_ids();
+            if writes.rollback(runtime) {
                 error
             } else {
-                crate::connection_store::recovery_required(&[connection_id.to_owned()])
+                crate::connection_store::recovery_required(&connection_ids)
             }
         },
     );
@@ -519,6 +632,9 @@ fn remove_unused_credentials(runtime: &RuntimeContext, connection: &SavedConnect
         return;
     }
     for suffix in [DB_SECRET_SUFFIX, SSH_SECRET_SUFFIX, SSH_PASSPHRASE_SUFFIX] {
+        if suffix == DB_SECRET_SUFFIX && skip_connection_db_keychain_delete(connection) {
+            continue;
+        }
         if let Err(error) = runtime
             .secrets
             .delete(&secret_account(&connection.id, suffix))
@@ -546,6 +662,16 @@ fn redact_connection(mut connection: SavedConnection) -> SavedConnection {
     connection.params.ssh_password = None;
     connection.params.ssh_key_passphrase = None;
     connection.params.connection_id = None;
+    connection.params.socks5_proxy_username = None;
+    connection.params.socks5_proxy_password = None;
+    if let Some(endpoint) = connection
+        .params
+        .proxy
+        .as_mut()
+        .and_then(|proxy| proxy.endpoint.as_mut())
+    {
+        endpoint.password = None;
+    }
     connection
 }
 
@@ -572,6 +698,166 @@ pub(crate) fn require_iam_token(iam_auth: bool, password: Option<&str>) -> Resul
 
 fn secret_account(connection_id: &str, suffix: &str) -> String {
     format!("{connection_id}:{suffix}")
+}
+
+/// Keychain account for a shared credential profile password. Uses a dedicated
+/// namespace so a profile id cannot collide with a connection id (`{id}:db`).
+pub(crate) fn profile_db_secret_account(profile_id: &str) -> String {
+    format!("{profile_id}:profile:db")
+}
+
+fn validate_credential_profile_reference(
+    file: &ConnectionsFile,
+    connection_id: &str,
+    params: &ConnectionParams,
+) -> Result<(), String> {
+    if let Some(profile_id) = params.credential_profile_id.as_deref() {
+        if !file
+            .credential_profiles
+            .iter()
+            .any(|profile| profile.id == profile_id)
+        {
+            return Err(format!("Credential profile '{profile_id}' not found"));
+        }
+        crate::credential_profiles::validate_connection_profile_link(connection_id, profile_id)?;
+    }
+    Ok(())
+}
+
+/// Profile-linked connections never keep an inline DB password in `connections.json`.
+fn clear_profile_owned_inline_password(params: &mut ConnectionParams) {
+    if params.credential_profile_id.is_some() {
+        params.password = None;
+    }
+}
+
+/// Deletes a stale per-connection DB secret unless it aliases a linked profile's account.
+fn delete_connection_db_secret_if_distinct(
+    runtime: &RuntimeContext,
+    writes: &mut SecretWrites,
+    connection_id: &str,
+    profile_id: Option<&str>,
+) -> Result<(), String> {
+    if profile_id.is_some_and(|profile_id| {
+        crate::credential_profiles::connection_db_collides_with_profile_db(
+            connection_id,
+            profile_id,
+        )
+    }) {
+        return Ok(());
+    }
+    writes.delete(runtime, secret_account(connection_id, DB_SECRET_SUFFIX))?;
+    Ok(())
+}
+
+fn skip_connection_db_keychain_delete(connection: &SavedConnection) -> bool {
+    let Some(profile_id) = connection.params.credential_profile_id.as_deref() else {
+        return false;
+    };
+    crate::credential_profiles::connection_db_collides_with_profile_db(&connection.id, profile_id)
+}
+
+fn persist_credential_profile_password(
+    runtime: &RuntimeContext,
+    cache: &crate::credential_cache::CredentialCache,
+    file: &ConnectionsFile,
+    profile_id: &str,
+    password: &str,
+    writes: &mut SecretWrites,
+) -> Result<(), String> {
+    if password.is_empty() {
+        return Err("Credential profile password cannot be empty".to_string());
+    }
+    writes.set(runtime, profile_db_secret_account(profile_id), password)?;
+    for connection_id in crate::credential_profiles::connection_ids_for_profile(file, profile_id) {
+        crate::credential_cache::invalidate_db_password(cache, &connection_id);
+    }
+    Ok(())
+}
+
+fn create_credential_profile(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    name: String,
+    username: String,
+    password: String,
+) -> Result<CredentialProfile, String> {
+    modify_connections_file(runtime, state, |file, writes| {
+        let profile = crate::credential_profiles::create_profile_impl(file, &name, &username)?;
+        persist_credential_profile_password(
+            runtime,
+            &state.credential_cache,
+            file,
+            &profile.id,
+            &password,
+            writes,
+        )?;
+        Ok(profile)
+    })
+}
+
+fn delete_credential_profile(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    id: String,
+) -> Result<(), String> {
+    modify_connections_file(runtime, state, |file, writes| {
+        let dependents = crate::credential_profiles::dependent_connections_for_profile(file, &id);
+        if !dependents.is_empty() {
+            return Err(
+                crate::credential_profiles::credential_profile_delete_blocked_error(
+                    &id, dependents,
+                ),
+            );
+        }
+        if !file
+            .credential_profiles
+            .iter()
+            .any(|profile| profile.id == id)
+        {
+            return Err("Credential profile not found".to_string());
+        }
+        crate::credential_profiles::validate_profile_keychain_namespace(file, &id)?;
+        // The keychain delete belongs in the same lock window as the metadata
+        // removal: a failed delete then leaves the file untouched instead of
+        // publishing a removal it has to undo afterwards.
+        writes.delete(runtime, profile_db_secret_account(&id))?;
+        crate::credential_profiles::delete_profile_impl(file, &id)?;
+        crate::credential_cache::invalidate_db_password(&state.credential_cache, &id);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+fn update_credential_profile(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    id: String,
+    name: String,
+    username: String,
+    password: Option<String>,
+) -> Result<(), String> {
+    modify_connections_file(runtime, state, |file, writes| {
+        if !file
+            .credential_profiles
+            .iter()
+            .any(|profile| profile.id == id)
+        {
+            return Err("Credential profile not found".to_string());
+        }
+        if let Some(password) = password.as_deref() {
+            persist_credential_profile_password(
+                runtime,
+                &state.credential_cache,
+                file,
+                &id,
+                password,
+                writes,
+            )?;
+        }
+        crate::credential_profiles::update_profile_impl(file, &id, &name, &username)?;
+        Ok(())
+    })
 }
 
 fn non_empty(value: Option<&String>) -> Option<&str> {
@@ -614,7 +900,13 @@ fn persist_passwords(
     writes: &mut SecretWrites,
 ) -> Result<(), String> {
     if !params.save_in_keychain.unwrap_or(false) {
+        clear_profile_owned_inline_password(params);
         return Ok(());
+    }
+    let profile_id = params.credential_profile_id.clone();
+    if profile_id.is_some() {
+        clear_profile_owned_inline_password(params);
+        delete_connection_db_secret_if_distinct(runtime, writes, id, profile_id.as_deref())?;
     }
     // A keychain failure fails the save: secrets are never silently moved
     // into the connections file.
@@ -623,6 +915,9 @@ fn persist_passwords(
         (SSH_SECRET_SUFFIX, params.ssh_password.as_deref()),
         (SSH_PASSPHRASE_SUFFIX, params.ssh_key_passphrase.as_deref()),
     ] {
+        if suffix == DB_SECRET_SUFFIX && profile_id.is_some() {
+            continue;
+        }
         if let Some(value) = value {
             if value.is_empty() {
                 writes.delete(runtime, secret_account(id, suffix))?;
@@ -681,6 +976,10 @@ fn merge_and_persist_update_secrets(
             SSH_PASSPHRASE_SUFFIX,
         ),
     ] {
+        if suffix == DB_SECRET_SUFFIX && params.credential_profile_id.is_some() {
+            *field = None;
+            continue;
+        }
         if field.is_none() {
             *field = if existing.save_in_keychain.unwrap_or(false) {
                 runtime.secrets.get(&secret_account(id, suffix))?
@@ -688,6 +987,15 @@ fn merge_and_persist_update_secrets(
                 previous.clone()
             };
         }
+    }
+    if params.credential_profile_id.is_some() {
+        clear_profile_owned_inline_password(params);
+        delete_connection_db_secret_if_distinct(
+            runtime,
+            writes,
+            id,
+            params.credential_profile_id.as_deref(),
+        )?;
     }
     if !params.ssh_enabled.unwrap_or(false) && keychain {
         // Empty values delete the stored SSH secrets of a disabled tunnel.
@@ -771,11 +1079,24 @@ fn persist_plugin_secrets(
 }
 
 /// Secrets a plugin SQL builder may forward: the connection URI, the database
-/// password and the plugin-owned secrets. Never fails (see
-/// `commands::apply_sql_builder_secrets`); SSH secrets are skipped because the
+/// password and the plugin-owned secrets. SSH secrets are skipped because the
 /// builders never open tunnels.
-pub(crate) fn bind_sql_builder_secrets(runtime: &RuntimeContext, connection: &mut SavedConnection) {
+///
+/// Credential profiles fail closed (same as connect/test): an unresolved profile
+/// aborts with an error and never falls back to inline connection credentials.
+/// Other keychain reads stay lenient via [`commands::apply_sql_builder_secrets`].
+pub(crate) fn bind_sql_builder_secrets(
+    runtime: &RuntimeContext,
+    connection: &mut SavedConnection,
+) -> Result<(), String> {
     let id = connection.id.clone();
+    let profile_password = if connection.params.credential_profile_id.is_some() {
+        let file = load_file(runtime)?;
+        apply_credential_profile(runtime, &file, &mut connection.params)?;
+        connection.params.password.clone()
+    } else {
+        None
+    };
     crate::commands::apply_sql_builder_secrets(
         &mut connection.params,
         &id,
@@ -789,23 +1110,79 @@ pub(crate) fn bind_sql_builder_secrets(runtime: &RuntimeContext, connection: &mu
             }
         },
         || {
-            runtime
-                .secrets
-                .get(&secret_account(&id, DB_SECRET_SUFFIX))?
-                .ok_or_else(|| "No password stored".to_string())
+            if let Some(password) = profile_password {
+                Ok(password)
+            } else {
+                runtime
+                    .secrets
+                    .get(&secret_account(&id, DB_SECRET_SUFFIX))?
+                    .ok_or_else(|| "No password stored".to_string())
+            }
         },
     );
     let plugin_secrets = load_plugin_secrets(runtime, connection);
     connection.params.extra.extend(plugin_secrets);
+    Ok(())
 }
 
 fn delete_plugin_secrets(runtime: &RuntimeContext, connection: &SavedConnection) {
+    let bundle =
+        crate::plugins::extension_policy::secret_key(&connection.params.driver, &connection.id);
+    if let Err(error) = runtime.secrets.delete(&bundle) {
+        log::warn!("Failed to remove plugin service credentials: {error}");
+    }
+
     for key in &connection.plugin_secret_keys {
         let account = plugin_secret_account(&connection.id, &connection.params.driver, key);
         if let Err(error) = runtime.secrets.delete(&account) {
             log::warn!("Failed to remove plugin secret '{key}': {error}");
         }
     }
+}
+
+/// Replace a connection's inline login with the shared credential profile it
+/// references. The profile supplies the username and the password stored under
+/// `{profile_id}:profile:db` (see [`profile_db_secret_account`]).
+///
+/// Fail-closed: a referenced profile that is missing, or a profile without a
+/// stored password, is an error. It never falls back to the connection's own
+/// password, so a stale inline credential cannot silently take over.
+///
+/// IAM connections keep their per-connect token: the profile only supplies the
+/// username, because their password is never a stored secret.
+pub(crate) fn resolve_credential_profile(
+    params: &mut ConnectionParams,
+    profiles: &[CredentialProfile],
+    read_password: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let Some(profile_id) = params.credential_profile_id.clone() else {
+        return Ok(());
+    };
+    let profile = profiles
+        .iter()
+        .find(|profile| profile.id == profile_id)
+        .ok_or_else(|| format!("Credential profile '{profile_id}' not found"))?;
+    let username = profile.username.clone();
+    if params.use_iam_auth.unwrap_or(false) {
+        params.username = Some(username);
+        return Ok(());
+    }
+    let password = read_password(&profile_id)?.ok_or_else(|| {
+        format!("Password for credential profile '{profile_id}' is unavailable in the OS keychain")
+    })?;
+    params.username = Some(username);
+    params.password = Some(password);
+    Ok(())
+}
+
+fn apply_credential_profile(
+    runtime: &RuntimeContext,
+    file: &ConnectionsFile,
+    params: &mut ConnectionParams,
+) -> Result<(), String> {
+    resolve_credential_profile(params, &file.credential_profiles, |profile_id| {
+        runtime.secrets.get(&profile_db_secret_account(profile_id))
+    })
 }
 
 fn restore_secrets(
@@ -815,7 +1192,9 @@ fn restore_secrets(
 ) -> Result<(), String> {
     if params.save_in_keychain.unwrap_or(false) {
         // IAM tokens expire after 15 minutes, so a stored one is always stale.
-        if params.password.as_deref().is_none_or(str::is_empty)
+        // A referenced credential profile owns the password instead.
+        if params.credential_profile_id.is_none()
+            && params.password.as_deref().is_none_or(str::is_empty)
             && !params.use_iam_auth.unwrap_or(false)
         {
             params.password = runtime.secrets.get(&secret_account(id, DB_SECRET_SUFFIX))?;
@@ -861,31 +1240,89 @@ fn restore_secrets_for_connect(
     Ok(())
 }
 
+/// Provider imports must fail closed when credential storage is unavailable.
+pub(super) fn save_provider_connection(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    name: String,
+    mut params: ConnectionParams,
+    service_secrets: Value,
+) -> Result<SavedConnection, String> {
+    modify_connections_file(runtime, state, |file, writes| {
+        let id = Uuid::new_v4().to_string();
+        params.connection_id = None;
+        params.save_in_keychain = Some(true);
+        validate_credential_profile_reference(file, &id, &params)?;
+        if params.credential_profile_id.is_some() {
+            params.password = None;
+        }
+        let uri = params.connection_uri.take();
+        params.connection_uri_in_keychain = uri.as_ref().map(|_| true);
+        for (suffix, value) in [
+            (DB_SECRET_SUFFIX, params.password.take()),
+            (SSH_SECRET_SUFFIX, params.ssh_password.take()),
+            (SSH_PASSPHRASE_SUFFIX, params.ssh_key_passphrase.take()),
+            (CONNECTION_URI_SUFFIX, uri),
+        ] {
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                writes.set(runtime, secret_account(&id, suffix), &value)?;
+            }
+        }
+        if service_secrets
+            .as_object()
+            .is_some_and(|value| !value.is_empty())
+        {
+            writes.set(
+                runtime,
+                crate::plugins::extension_policy::secret_key(&params.driver, &id),
+                &service_secrets.to_string(),
+            )?;
+        }
+        let connection = SavedConnection {
+            id,
+            name,
+            params,
+            plugin_secret_keys: Vec::new(),
+            group_id: None,
+            sort_order: None,
+            detect_json_in_text_columns: None,
+            appearance: None,
+            tag_ids: None,
+            environment: None,
+            revision: crate::models::INITIAL_REVISION,
+            managed: false,
+        };
+        file.connections.push(connection.clone());
+        Ok(redact_connection(connection))
+    })
+}
+
 fn save_connection(
     runtime: &RuntimeContext,
     state: &Arc<ApplicationState>,
     name: String,
-    params: ConnectionParams,
+    mut params: ConnectionParams,
     plugin_secret_changes: PluginSecretChanges,
     detect_json_in_text_columns: Option<bool>,
     environment: Option<String>,
 ) -> Result<SavedConnection, String> {
     crate::commands::validate_connection_uri_persistence(&params)?;
     let id = Uuid::new_v4().to_string();
+    params.normalize_saved_approval();
     let environment = validate_environment(environment)?;
-    let writes = RefCell::new(SecretWrites::default());
-    let connection = update_file_with_secrets(runtime, state, &id, &writes, |file| {
-        let mut params = params;
+    let connection = modify_connections_file(runtime, state, |file, writes| {
         params.connection_id = None;
+        validate_credential_profile_reference(file, &id, &params)?;
         let plugin_secret_keys = persist_plugin_secrets(
             runtime,
             &id,
             None,
             &mut params,
             &plugin_secret_changes,
-            &mut writes.borrow_mut(),
+            writes,
         )?;
-        persist_secrets_for_create(runtime, &id, &mut params, &mut writes.borrow_mut())?;
+        persist_secrets_for_create(runtime, &id, &mut params, writes)?;
+        clear_profile_owned_inline_password(&mut params);
         let connection = SavedConnection {
             id: id.clone(),
             name,
@@ -898,6 +1335,7 @@ fn save_connection(
             tag_ids: None,
             environment,
             revision: crate::models::INITIAL_REVISION,
+            managed: false,
         };
         file.connections.push(connection.clone());
         Ok(connection)
@@ -938,6 +1376,50 @@ async fn create_sqlite_database(
     })
 }
 
+/// Opens a data file as a table and returns the connection that holds it. The
+/// workspace connection is saved the first time a driver opens a file and
+/// reused afterwards.
+async fn open_data_file(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    source: crate::application::data_files::DataFileSource,
+    workspace_name: String,
+) -> Result<crate::application::data_files::OpenedDataFile, String> {
+    use crate::application::data_files;
+
+    let prepared = data_files::open(runtime, source).await?;
+    let driver = prepared.params.driver.clone();
+    let existing = load_file(runtime)?
+        .connections
+        .into_iter()
+        .find(|connection| data_files::is_same_workspace(&connection.params, &prepared.params));
+    let connection_id = match existing {
+        Some(connection) => connection.id,
+        None => {
+            let name = workspace_name.trim();
+            if name.is_empty() {
+                return Err("The data file workspace needs a name".to_string());
+            }
+            save_connection(
+                runtime,
+                state,
+                name.to_string(),
+                prepared.params,
+                PluginSecretChanges::default(),
+                None,
+                None,
+            )?
+            .id
+        }
+    };
+    Ok(data_files::OpenedDataFile {
+        connection_id,
+        driver,
+        table: prepared.table,
+        format: prepared.format.to_string(),
+    })
+}
+
 /// Drops cached plugin connection metadata for both the old and the new driver
 /// of an edited connection, and tells the frontend when any was dropped.
 async fn invalidate_connection_metadata(
@@ -969,65 +1451,87 @@ fn update_connection(
     state: &Arc<ApplicationState>,
     id: String,
     name: String,
-    params: ConnectionParams,
+    mut params: ConnectionParams,
     plugin_secret_changes: PluginSecretChanges,
     detect_json_in_text_columns: Option<bool>,
     environment: Option<String>,
     expected_revision: Option<u64>,
 ) -> Result<SavedConnection, String> {
     crate::commands::validate_connection_uri_persistence(&params)?;
-    let environment = validate_environment(environment)?;
-    let writes = RefCell::new(SecretWrites::default());
-    let (connection, existing) = update_file_with_secrets(runtime, state, &id, &writes, |file| {
-        let index = file
-            .connections
-            .iter()
-            .position(|connection| connection.id == id)
-            .ok_or_else(|| "Connection not found".to_string())?;
-        let existing = file.connections[index].clone();
-        if let Some(expected) = expected_revision {
-            crate::connection_store::require_revision(&existing, expected)?;
-        }
-        let revision = existing
-            .next_revision()
-            .ok_or_else(|| "Connection revision limit reached".to_owned())?;
-        let mut params = params;
-        params.connection_id = None;
-        let plugin_secret_keys = persist_plugin_secrets(
-            runtime,
-            &id,
-            Some((&existing.params.driver, &existing.plugin_secret_keys)),
-            &mut params,
-            &plugin_secret_changes,
-            &mut writes.borrow_mut(),
-        )?;
-        merge_and_persist_update_secrets(
-            runtime,
-            &id,
-            &existing.params,
-            &mut params,
-            &mut writes.borrow_mut(),
-        )?;
-        let connection = SavedConnection {
-            id: id.clone(),
-            name,
-            params,
-            plugin_secret_keys,
-            group_id: existing.group_id.clone(),
-            sort_order: existing.sort_order,
-            detect_json_in_text_columns,
-            appearance: existing.appearance.clone(),
-            tag_ids: existing.tag_ids.clone(),
-            environment,
-            revision,
-        };
-        file.connections[index] = connection.clone();
-        Ok((connection, existing))
-    })?;
+    let (connection, previous_database) =
+        modify_connections_file(runtime, state, |file, writes| {
+            let index = file
+                .connections
+                .iter()
+                .position(|connection| connection.id == id)
+                .ok_or_else(|| "Connection not found".to_string())?;
+            let existing = file.connections[index].clone();
+            if let Some(expected) = expected_revision {
+                crate::connection_store::require_revision(&existing, expected)?;
+            }
+            let revision = existing
+                .next_revision()
+                .ok_or_else(|| "Connection revision limit reached".to_owned())?;
+            params.mcp_approval_mode = params
+                .mcp_approval_mode
+                .or(existing.params.mcp_approval_mode)
+                .flatten()
+                .map(Some);
+            let environment = validate_environment(environment)?;
+            params.connection_id = None;
+            validate_credential_profile_reference(file, &id, &params)?;
+            let old_target = serde_json::json!([
+                existing.params.driver,
+                existing.params.host,
+                existing.params.port,
+                existing.params.username,
+                existing.params.database
+            ]);
+            let new_target = serde_json::json!([
+                params.driver,
+                params.host,
+                params.port,
+                params.username,
+                params.database
+            ]);
+            if old_target != new_target {
+                writes.delete(
+                    runtime,
+                    crate::plugins::extension_policy::secret_key(&existing.params.driver, &id),
+                )?;
+            }
+            let plugin_secret_keys = persist_plugin_secrets(
+                runtime,
+                &id,
+                Some((&existing.params.driver, &existing.plugin_secret_keys)),
+                &mut params,
+                &plugin_secret_changes,
+                writes,
+            )?;
+            merge_and_persist_update_secrets(runtime, &id, &existing.params, &mut params, writes)?;
+            clear_profile_owned_inline_password(&mut params);
+            let connection = SavedConnection {
+                id,
+                name,
+                params,
+                plugin_secret_keys,
+                group_id: existing.group_id,
+                sort_order: existing.sort_order,
+                detect_json_in_text_columns,
+                appearance: existing.appearance,
+                tag_ids: existing.tag_ids,
+                environment,
+                revision,
+                managed: existing.managed,
+            };
+            let previous_database = existing.params.database;
+            file.connections[index] = connection.clone();
+            Ok((connection, previous_database))
+        })?;
     remove_unused_credentials(runtime, &connection);
     crate::credential_cache::invalidate_all_for_connection(&state.credential_cache, &connection.id);
     if let Some(database) = crate::models::single_db_before_multi_transition(
-        &existing.params.database,
+        &previous_database,
         &connection.params.database,
     ) {
         if let Err(error) = super::productivity::backfill_saved_queries_for_connection(
@@ -1057,8 +1561,7 @@ fn update_connection_password(
     password: Option<&str>,
     expected_revision: Option<u64>,
 ) -> Result<u64, String> {
-    let writes = RefCell::new(SecretWrites::default());
-    let revision = update_file_with_secrets(runtime, state, id, &writes, |file| {
+    let revision = modify_connections_file(runtime, state, |file, writes| {
         let connection = file
             .connections
             .iter_mut()
@@ -1066,6 +1569,9 @@ fn update_connection_password(
             .ok_or_else(|| "Connection not found".to_string())?;
         if let Some(expected) = expected_revision {
             crate::connection_store::require_revision(connection, expected)?;
+        }
+        if connection.params.credential_profile_id.is_some() {
+            return Err("The password of this connection is managed by its credential profile".into());
         }
         let revision = connection
             .next_revision()
@@ -1075,10 +1581,10 @@ fn update_connection_password(
             let account = secret_account(id, DB_SECRET_SUFFIX);
             match change {
                 crate::keychain_utils::StoredPasswordChange::Store(value) => {
-                    writes.borrow_mut().set(runtime, account, value)?
+                    writes.set(runtime, account, value)?
                 }
                 crate::keychain_utils::StoredPasswordChange::Delete => {
-                    writes.borrow_mut().delete(runtime, account)?
+                    writes.delete(runtime, account)?
                 }
                 crate::keychain_utils::StoredPasswordChange::Keep => {}
             }
@@ -1105,8 +1611,7 @@ fn delete_connection(
     state: &Arc<ApplicationState>,
     id: &str,
 ) -> Result<(), String> {
-    let writes = RefCell::new(SecretWrites::default());
-    let removed = update_file_with_secrets(runtime, state, id, &writes, |file| {
+    let removed = modify_connections_file(runtime, state, |file, writes| {
         let removed = file
             .connections
             .iter()
@@ -1115,13 +1620,9 @@ fn delete_connection(
         // The secrets go first so a failure leaves the file untouched; the
         // password entries are best effort, the URI entry is not.
         for suffix in [DB_SECRET_SUFFIX, SSH_SECRET_SUFFIX, SSH_PASSPHRASE_SUFFIX] {
-            let _ = writes
-                .borrow_mut()
-                .delete(runtime, secret_account(id, suffix));
+            let _ = writes.delete(runtime, secret_account(id, suffix));
         }
-        writes
-            .borrow_mut()
-            .delete(runtime, secret_account(id, CONNECTION_URI_SUFFIX))?;
+        writes.delete(runtime, secret_account(id, CONNECTION_URI_SUFFIX))?;
         file.connections.retain(|connection| connection.id != id);
         Ok(removed)
     })?;
@@ -1155,65 +1656,63 @@ fn clean_up_deleted_connection(
     {
         log::warn!("Failed to remove query history of deleted connection {id}: {error}");
     }
+    if let Err(error) = super::schema_notes::remove_for_connection(runtime.paths.config_dir(), id) {
+        log::warn!("Failed to remove schema notes of deleted connection {id}: {error}");
+    }
 }
 
 fn duplicate_connection(
     runtime: &RuntimeContext,
     state: &Arc<ApplicationState>,
     id: &str,
+    allow_approval_override: bool,
 ) -> Result<SavedConnection, String> {
     let new_id = Uuid::new_v4().to_string();
-    let writes = RefCell::new(SecretWrites::default());
-    let duplicate = update_file_with_secrets(runtime, state, &new_id, &writes, |file| {
+    modify_connections_file(runtime, state, |file, writes| {
         let mut original = find_connection(file, id)?;
-        {
-            let mut writes = writes.borrow_mut();
-            for suffix in [
-                DB_SECRET_SUFFIX,
-                SSH_SECRET_SUFFIX,
-                SSH_PASSPHRASE_SUFFIX,
-                CONNECTION_URI_SUFFIX,
-            ] {
-                let should_copy = if suffix == CONNECTION_URI_SUFFIX {
-                    original.params.connection_uri_in_keychain.unwrap_or(false)
-                } else if suffix == DB_SECRET_SUFFIX
-                    && original.params.use_iam_auth.unwrap_or(false)
-                {
-                    false
-                } else {
-                    original.params.save_in_keychain.unwrap_or(false)
-                };
-                if !should_copy {
-                    continue;
-                }
-                if let Some(secret) = runtime.secrets.get(&secret_account(id, suffix))? {
-                    writes.set(runtime, secret_account(&new_id, suffix), &secret)?;
-                } else if suffix == CONNECTION_URI_SUFFIX {
-                    original.params.connection_uri_in_keychain = None;
-                }
-            }
-            // A secret that can no longer be read is not copied, and the
-            // duplicate does not list it.
-            let plugin_secrets = load_plugin_secrets(runtime, &original);
-            for (key, value) in &plugin_secrets {
-                writes.set(
-                    runtime,
-                    plugin_secret_account(&new_id, &original.params.driver, key),
-                    value,
-                )?;
-            }
-            original.plugin_secret_keys = {
-                let mut keys: Vec<String> = plugin_secrets.into_keys().collect();
-                keys.sort();
-                keys
-            };
+        if !allow_approval_override && original.params.mcp_approval_mode.flatten().is_some() {
+            return Err(DUPLICATE_APPROVAL_REQUIRES_ADMIN.into());
         }
+        for suffix in [
+            DB_SECRET_SUFFIX,
+            SSH_SECRET_SUFFIX,
+            SSH_PASSPHRASE_SUFFIX,
+            CONNECTION_URI_SUFFIX,
+        ] {
+            let should_copy = if suffix == CONNECTION_URI_SUFFIX {
+                original.params.connection_uri_in_keychain.unwrap_or(false)
+            } else if suffix == DB_SECRET_SUFFIX && original.params.use_iam_auth.unwrap_or(false) {
+                false
+            } else {
+                original.params.save_in_keychain.unwrap_or(false)
+            };
+            if !should_copy {
+                continue;
+            }
+            if let Some(secret) = runtime.secrets.get(&secret_account(id, suffix))? {
+                writes.set(runtime, secret_account(&new_id, suffix), &secret)?;
+            } else if suffix == CONNECTION_URI_SUFFIX {
+                original.params.connection_uri_in_keychain = None;
+            }
+        }
+        // A secret that can no longer be read is not copied, and the
+        // duplicate does not list it.
+        let plugin_secrets = load_plugin_secrets(runtime, &original);
+        for (key, value) in &plugin_secrets {
+            writes.set(
+                runtime,
+                plugin_secret_account(&new_id, &original.params.driver, key),
+                value,
+            )?;
+        }
+        let mut plugin_secret_keys: Vec<String> = plugin_secrets.into_keys().collect();
+        plugin_secret_keys.sort();
         let appearance = duplicate_appearance(runtime.paths.data_dir(), &original, &new_id);
         let duplicate = SavedConnection {
             id: new_id.clone(),
             name: format!("{} (Copy)", original.name),
             params: original.params,
-            plugin_secret_keys: original.plugin_secret_keys,
+            plugin_secret_keys,
             group_id: original.group_id,
             sort_order: None,
             detect_json_in_text_columns: original.detect_json_in_text_columns,
@@ -1221,11 +1720,72 @@ fn duplicate_connection(
             tag_ids: original.tag_ids,
             environment: validate_environment(original.environment).unwrap_or(None),
             revision: crate::models::INITIAL_REVISION,
+            managed: false,
         };
         file.connections.push(duplicate.clone());
-        Ok(duplicate)
-    })?;
-    Ok(redact_connection(duplicate))
+        Ok(redact_connection(duplicate))
+    })
+}
+
+fn set_connection_appearance(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    id: &str,
+    appearance: Option<ConnectionAppearance>,
+) -> Result<(), String> {
+    modify_connections_file(runtime, state, |file, _writes| {
+        let connection = file
+            .connections
+            .iter_mut()
+            .find(|connection| connection.id == id)
+            .ok_or_else(|| "Connection not found".to_string())?;
+        connection.appearance = appearance;
+        Ok(())
+    })
+}
+
+fn create_connection_tag(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    name: String,
+    color: String,
+) -> Result<crate::models::ConnectionTag, String> {
+    modify_connections_file(runtime, state, |file, _writes| {
+        crate::connection_tags::create_tag_impl(file, &name, &color)
+    })
+}
+
+fn update_connection_tag(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    id: &str,
+    name: String,
+    color: String,
+) -> Result<(), String> {
+    modify_connections_file(runtime, state, |file, _writes| {
+        crate::connection_tags::update_tag_impl(file, id, &name, &color)
+    })
+}
+
+fn delete_connection_tag(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    id: &str,
+) -> Result<(), String> {
+    modify_connections_file(runtime, state, |file, _writes| {
+        crate::connection_tags::delete_tag_impl(file, id)
+    })
+}
+
+fn set_connection_tags(
+    runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
+    connection_id: &str,
+    tag_ids: Vec<String>,
+) -> Result<(), String> {
+    modify_connections_file(runtime, state, |file, _writes| {
+        crate::connection_tags::set_connection_tags_impl(file, connection_id, &tag_ids)
+    })
 }
 
 fn duplicate_appearance(
@@ -1249,7 +1809,7 @@ fn create_group(
     name: String,
     parent_id: Option<String>,
 ) -> Result<ConnectionGroup, String> {
-    update_file(runtime, state, |file| {
+    modify_connections_file(runtime, state, |file, _writes| {
         validate_parent(file, parent_id.as_deref())?;
         let sort_order = next_group_order(file, &parent_id);
         let group = ConnectionGroup {
@@ -1270,7 +1830,7 @@ fn create_group_path(
     path: &str,
     parent_id: Option<String>,
 ) -> Result<ConnectionGroup, String> {
-    update_file(runtime, state, |file| {
+    modify_connections_file(runtime, state, |file, _writes| {
         validate_parent(file, parent_id.as_deref())?;
         let segments = crate::commands::parse_group_path(path)?;
         let mut current_parent = parent_id;
@@ -1325,7 +1885,7 @@ fn update_group(
     collapsed: Option<bool>,
     sort_order: Option<i32>,
 ) -> Result<ConnectionGroup, String> {
-    update_file(runtime, state, |file| {
+    modify_connections_file(runtime, state, |file, _writes| {
         let group = file
             .groups
             .iter_mut()
@@ -1350,7 +1910,7 @@ fn move_group(
     id: &str,
     parent_id: Option<String>,
 ) -> Result<ConnectionGroup, String> {
-    update_file(runtime, state, |file| {
+    modify_connections_file(runtime, state, |file, _writes| {
         if !file.groups.iter().any(|group| group.id == id) {
             return Err(format!("Group with ID {id} not found"));
         }
@@ -1371,7 +1931,7 @@ fn delete_group(
     state: &Arc<ApplicationState>,
     id: &str,
 ) -> Result<(), String> {
-    let removed = update_file(runtime, state, |file| {
+    let removed = modify_connections_file(runtime, state, |file, _writes| {
         if !file.groups.iter().any(|group| group.id == id) {
             return Err(format!("Group with ID {id} not found"));
         }
@@ -1401,7 +1961,7 @@ fn move_connection(
     group_id: Option<String>,
     sort_order: Option<i32>,
 ) -> Result<SavedConnection, String> {
-    let updated = update_file(runtime, state, |file| {
+    modify_connections_file(runtime, state, |file, _writes| {
         validate_parent(file, group_id.as_deref())?;
         let connection = file
             .connections
@@ -1412,9 +1972,8 @@ fn move_connection(
         if let Some(sort_order) = sort_order {
             connection.sort_order = Some(sort_order);
         }
-        Ok(connection.clone())
-    })?;
-    Ok(redact_connection(updated))
+        Ok(redact_connection(connection.clone()))
+    })
 }
 
 fn reorder_groups(
@@ -1422,7 +1981,7 @@ fn reorder_groups(
     state: &Arc<ApplicationState>,
     orders: Vec<(String, i32)>,
 ) -> Result<(), String> {
-    update_file(runtime, state, |file| {
+    modify_connections_file(runtime, state, |file, _writes| {
         for (id, order) in orders {
             if let Some(group) = file.groups.iter_mut().find(|group| group.id == id) {
                 group.sort_order = order;
@@ -1437,7 +1996,7 @@ fn reorder_connections(
     state: &Arc<ApplicationState>,
     orders: Vec<(String, i32)>,
 ) -> Result<(), String> {
-    update_file(runtime, state, |file| {
+    modify_connections_file(runtime, state, |file, _writes| {
         for (id, order) in orders {
             if let Some(connection) = file
                 .connections
@@ -1510,6 +2069,7 @@ pub async fn disconnect_connection(
     connection_id: &str,
 ) -> Result<(), String> {
     super::query_sessions::release_connection(runtime, session_id, connection_id).await;
+    super::routine_debug::release(session_id, Some(connection_id)).await;
     let still_owned = if let (Some(state), Some(session_id)) = (state, session_id) {
         let mut sessions = state
             .web_active_connections
@@ -1552,10 +2112,12 @@ fn prepare_connection_request(
     runtime: &RuntimeContext,
     request: &mut TestConnectionRequest,
 ) -> Result<(), String> {
+    super::read_only::prepare_params(&mut request.params);
     let iam_auth = request.params.use_iam_auth.unwrap_or(false);
     let mut stored_plugin_secrets = std::collections::HashMap::new();
+    let file = load_file(runtime)?;
     let saved = match request.connection_id.as_deref() {
-        Some(connection_id) => find_connection(&load_file(runtime)?, connection_id).ok(),
+        Some(connection_id) => find_connection(&file, connection_id).ok(),
         None => None,
     };
     if let Some(saved) = saved {
@@ -1565,11 +2127,17 @@ fn prepare_connection_request(
             stored_plugin_secrets = load_plugin_secrets(runtime, &saved);
             stored_plugin_secrets.retain(|key, _| !request.plugin_secret_changes.contains_key(key));
         }
-        if request.params.password.as_deref().is_none_or(str::is_empty) && !iam_auth {
+        if request.params.credential_profile_id.is_none()
+            && request.params.password.as_deref().is_none_or(str::is_empty)
+            && !iam_auth
+        {
             request.params.password = saved.params.password;
         }
         restore_secrets_for_connect(runtime, &saved.id, &mut request.params)?;
     }
+    // A profile selected in the modal (saved or not) owns the login; resolve it
+    // after the saved connection's secrets so it always wins.
+    apply_credential_profile(runtime, &file, &mut request.params)?;
     crate::plugin_secrets::apply_runtime_changes(
         &mut request.params,
         stored_plugin_secrets,
@@ -1602,6 +2170,25 @@ async fn list_databases(
         .await
         .ok_or_else(|| format!("Driver not found: {}", resolved.driver))?;
     driver.get_databases(&resolved).await
+}
+
+async fn open_saved_connection(
+    runtime: &RuntimeContext,
+    session_id: Option<Uuid>,
+    connection_id: String,
+) -> Result<String, String> {
+    let saved = find_connection(&load_file(runtime)?, &connection_id)?;
+    test_connection(
+        runtime,
+        session_id,
+        TestConnectionRequest {
+            params: saved.params,
+            connection_id: Some(connection_id),
+            plugin_secret_changes: std::collections::HashMap::new(),
+            progress_id: None,
+        },
+    )
+    .await
 }
 
 async fn test_connection(
@@ -1692,7 +2279,7 @@ async fn test_connection(
             progress_id.as_deref(),
             step,
             "ok",
-            resolved.port.map(|port| format!("127.0.0.1:{port}")),
+            tunnel_endpoint_detail(&resolved),
         );
     }
 
@@ -1721,6 +2308,7 @@ async fn test_connection(
         Some(db_target),
     );
     let capabilities = &driver.manifest().capabilities;
+    super::read_only::validate_support(&resolved, capabilities)?;
     if capabilities.file_based
         && crate::fs_path::requires_existing_database_file(
             capabilities.in_memory,
@@ -1763,6 +2351,15 @@ async fn test_connection(
         None,
     );
     Ok("Connection successful!".to_string())
+}
+
+/// Local endpoint the test log reports once a tunnel is up. A SOCKS5 tunnel
+/// leaves `host`/`port` on the database, so it reports the proxy listener.
+fn tunnel_endpoint_detail(resolved: &ConnectionParams) -> Option<String> {
+    match (&resolved.socks5_proxy_host, resolved.socks5_proxy_port) {
+        (Some(host), Some(port)) => Some(format!("SOCKS5 {host}:{port}")),
+        _ => resolved.port.map(|port| format!("127.0.0.1:{port}")),
+    }
 }
 
 /// `host:port` for the connection test log. A host that is a URL
@@ -1888,11 +2485,34 @@ fn json(value: impl Serialize) -> Result<Value, String> {
 }
 
 #[cfg(test)]
+pub(crate) mod connections_file_read_hooks {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AFTER_READ_HOOK: RefCell<Option<Box<dyn FnOnce() + Send>>> = const { RefCell::new(None) };
+    }
+    pub fn arm_after_connections_read_hook(hook: Box<dyn FnOnce() + Send>) {
+        AFTER_READ_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(hook);
+        });
+    }
+
+    pub(crate) fn fire_after_connections_read_hook() {
+        AFTER_READ_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook();
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 #[path = "connections_tests.rs"]
 mod tests;
 
 pub async fn set_selected_databases(
     runtime: &RuntimeContext,
+    state: &Arc<ApplicationState>,
     connection_id: &str,
     mut databases: Vec<String>,
 ) -> Result<(), String> {
@@ -1902,24 +2522,23 @@ pub async fn set_selected_databases(
     if databases.iter().any(|db| db.trim().is_empty()) {
         return Err("Database names cannot be empty".to_string());
     }
-    let driver_id = find_connection(&load_file(runtime)?, connection_id)?
-        .params
-        .driver;
-    let is_schema_based = crate::drivers::registry::get_driver(&driver_id)
+    let driver = find_connection(&load_connections_snapshot(runtime)?, connection_id)?.params.driver;
+    let is_schema_based = crate::drivers::registry::get_driver(&driver)
         .await
         .map(|driver| driver.manifest().capabilities.schemas)
         .unwrap_or(false);
-    crate::persistence::update_connections_file(&runtime.paths.connections_file(), |file| {
+    let selection = if databases.len() == 1 && !is_schema_based {
+        crate::models::DatabaseSelection::Single(databases.remove(0))
+    } else {
+        crate::models::DatabaseSelection::Multiple(databases)
+    };
+    modify_connections_file(runtime, state, |file, _writes| {
         let connection = file
             .connections
             .iter_mut()
             .find(|connection| connection.id == connection_id)
-            .ok_or("Connection not found")?;
-        connection.params.database = if databases.len() == 1 && !is_schema_based {
-            crate::models::DatabaseSelection::Single(databases.remove(0))
-        } else {
-            crate::models::DatabaseSelection::Multiple(databases)
-        };
+            .ok_or_else(|| "Connection not found".to_string())?;
+        connection.params.database = selection;
         Ok(())
     })
 }

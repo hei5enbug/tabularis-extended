@@ -129,6 +129,9 @@ export function defineTransportContractSuite(
             await expect(harness.transport.call('get_ssh_connections', undefined)).resolves.toEqual(
                 [],
             );
+            await expect(
+                harness.transport.call('list_credential_profiles', undefined),
+            ).resolves.toEqual([]);
             await expect(harness.transport.call('get_k8s_connections', undefined)).resolves.toEqual(
                 [],
             );
@@ -186,6 +189,18 @@ export function defineTransportContractSuite(
                 mimeType: 'text/csv',
                 token: 'query-export-download-token',
                 size: 14,
+            });
+            await expect(
+                harness.transport.call('export_rows_to_xlsx', {
+                    columns: ['id', 'name'],
+                    rows: [[1, 'Ada']],
+                }),
+            ).resolves.toEqual({
+                kind: 'download',
+                fileName: 'result.xlsx',
+                mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                token: 'rows-export-download-token',
+                size: 5120,
             });
             await expect(
                 harness.transport.call('cancel_export', {
@@ -586,6 +601,29 @@ export function defineTransportContractSuite(
                 },
             });
             await expect(
+                harness.transport.call('preview_dml_changes', {
+                    connectionId: 'query-fixture',
+                    sql: "UPDATE orders SET status = 'paid' WHERE id = 1",
+                    limit: 100,
+                }),
+            ).resolves.toEqual({
+                kind: 'update',
+                target: '"public"."orders"',
+                sourceSql: "UPDATE orders SET status = 'paid' WHERE id = 1",
+                connectionId: 'query-fixture',
+                schema: null,
+                database: null,
+                previewSql:
+                    'SELECT "status" AS "status (current)", \'paid\' AS "status (proposed)", "orders".* FROM "orders" WHERE ("id" OPERATOR(pg_catalog.=) 1) LIMIT 101',
+                assignedColumns: ['status'],
+                hasFilter: true,
+                limit: 100,
+                truncated: false,
+                triggers: 0,
+                rules: 0,
+                result: QUERY_RESULT,
+            });
+            await expect(
                 harness.transport.call('cancel_query', {
                     connectionId: 'query-fixture',
                     queryRequestId: 'query-request-1',
@@ -913,7 +951,9 @@ async function handleRequest(
         return;
     }
     if (
-        (command === 'get_ssh_connections' || command === 'get_k8s_connections') &&
+        (command === 'get_ssh_connections' ||
+            command === 'get_k8s_connections' ||
+            command === 'list_credential_profiles') &&
         body === 'null'
     ) {
         sendSuccess(response, [], requestId);
@@ -1063,6 +1103,16 @@ async function handleRequest(
                 mimeType: 'text/csv',
                 token: 'query-export-download-token',
                 size: 14,
+            },
+        },
+        export_rows_to_xlsx: {
+            request: {columns: ['id', 'name'], rows: [[1, 'Ada']]},
+            response: {
+                kind: 'download',
+                fileName: 'result.xlsx',
+                mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+                token: 'rows-export-download-token',
+                size: 5120,
             },
         },
         cancel_export: {
@@ -1599,6 +1649,30 @@ async function handleRequest(
                     payload: '[]',
                     original_query: 'SELECT 1 AS value',
                 },
+            },
+        },
+        preview_dml_changes: {
+            request: {
+                connectionId: 'query-fixture',
+                sql: "UPDATE orders SET status = 'paid' WHERE id = 1",
+                limit: 100,
+            },
+            response: {
+                kind: 'update',
+                target: '"public"."orders"',
+                sourceSql: "UPDATE orders SET status = 'paid' WHERE id = 1",
+                connectionId: 'query-fixture',
+                schema: null,
+                database: null,
+                previewSql:
+                    'SELECT "status" AS "status (current)", \'paid\' AS "status (proposed)", "orders".* FROM "orders" WHERE ("id" OPERATOR(pg_catalog.=) 1) LIMIT 101',
+                assignedColumns: ['status'],
+                hasFilter: true,
+                limit: 100,
+                truncated: false,
+                triggers: 0,
+                rules: 0,
+                result: QUERY_RESULT,
             },
         },
         cancel_query: {

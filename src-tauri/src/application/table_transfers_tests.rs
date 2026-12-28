@@ -653,6 +653,7 @@ mod sqlite_round_trip {
                     tag_ids: None,
                     environment: None,
                     revision: 0,
+                    managed: false,
                 }
             })
             .collect();
@@ -1397,6 +1398,7 @@ mod sqlite_round_trip {
             let runtime = self.runtime.clone();
             let task_state = DumpCancellationState {
                 handles: state.handles.clone(),
+                ..Default::default()
             };
             let task_path = path.to_path_buf();
             let import = tokio::spawn(async move {

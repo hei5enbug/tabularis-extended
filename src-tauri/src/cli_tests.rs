@@ -149,6 +149,17 @@ fn psn_인자는_무시하고_나머지_플래그는_보존한다() {
     assert!(actual.mcp && actual.debug && actual.command.is_none());
 }
 #[test]
+fn 데이터_파일로_실행하면_열_파일_목록으로_해석한다() {
+    // given
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("sample.csv");
+    std::fs::write(&file, "id\n1\n").unwrap();
+    // when
+    let actual = parse_args(argv(&["tabularis", file.to_str().unwrap()])).unwrap();
+    // then
+    assert_eq!(actual.files, [file]);
+}
+#[test]
 fn 일반_실행의_도움말과_버전은_clap에_전달한다() {
     // given
     let arguments = [vec!["tabularis", "--help"], vec!["tabularis", "--version"]];

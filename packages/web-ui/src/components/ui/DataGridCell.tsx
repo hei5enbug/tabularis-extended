@@ -1,4 +1,6 @@
 import React from 'react';
+import {booleanEditValue, parseBooleanValue} from '@/utils/boolean';
+import {BooleanInput} from './BooleanInput';
 import {ExternalLink, Eye, EyeOff} from 'lucide-react';
 import {MASKED_PLACEHOLDER} from '@/utils/columnMasking';
 import {
@@ -11,6 +13,8 @@ import {
     serializePkKey,
     isZebraStripedRow,
     getFrozenCellBackdropClass,
+    FROZEN_COLUMN_BOUNDARY_CLASS,
+    FROZEN_FIELD_BOUNDARY_CLASS,
     type ColumnDisplayInfo,
 } from '@/utils/dataGrid';
 import {isGeometricType} from '@/utils/geometry';
@@ -57,6 +61,7 @@ export interface DataGridCellProps {
     findMatch?: FindMatchState;
     /** Sticky `top` offset while this cell's row is frozen (transposed layout, #561). */
     frozenTop?: number | null;
+    isFrozenBoundary: boolean;
     /** Zebra backdrop for a frozen cell; defaults to the row's zebra stripe. */
     isZebra?: boolean;
     /** Width constraint applied to the cell when it isn't being edited. */
@@ -91,6 +96,7 @@ export function DataGridCell({
     frozenLeft,
     findMatch,
     frozenTop = null,
+    isFrozenBoundary,
     isZebra,
     widthClassName = 'max-w-[300px]',
     className = '',
@@ -115,6 +121,7 @@ export function DataGridCell({
         readonly: readonlyProp,
         nullLabel,
         zebraStripes,
+        cellDensityClass,
         maskedColIndices,
         revealedColIndices,
         revealedCells,
@@ -167,6 +174,17 @@ export function DataGridCell({
     } = resolved;
 
     const colTypeForCell = columnTypeMap?.get(colName);
+    const booleanType = ctx.booleanTypeMap?.get(colName);
+    const isBooleanCell =
+        booleanType !== undefined || (!colTypeForCell && typeof displayValue === 'boolean');
+    const booleanValue = isBooleanCell ? parseBooleanValue(displayValue) : undefined;
+    const booleanDisabled = !!(
+        readonlyProp ||
+        !ctx.tableName ||
+        isPendingDelete ||
+        (!isInsertion && !pkColumns?.length) ||
+        ctx.generatedColumns?.has(colName.toLowerCase())
+    );
     const rawCellValue = cellValue;
     const isJsonCell = isJsonCellTarget(colTypeForCell, rawCellValue) && !isPendingDelete;
     const isLongTextCell =
@@ -208,13 +226,12 @@ export function DataGridCell({
             `rcell-${getResultValueType(rawCellValue, colTypeForCell)}`;
     }
 
-    // Frozen first column (#1152), or first row when transposed: sticky, on
-    // an opaque backdrop. Sticky already anchors the inline editor, so the
+    // Frozen fields sit on an opaque backdrop and already anchor the inline editor, so the
     // cell must not switch to `relative` while editing, and its focus mark is
     // an outline because an inset ring would sit under the backdrop.
     const isFrozen = frozenLeft !== null || frozenTop !== null;
     const frozenClass = isFrozen
-        ? `sticky z-[5] ${getFrozenCellBackdropClass({
+        ? `sticky ${isEditing ? 'z-[7]' : 'z-[5]'} ${getFrozenCellBackdropClass({
               isSelected,
               isInsertion,
               isPendingDelete,
@@ -222,6 +239,12 @@ export function DataGridCell({
               formatTone: formatRowTone,
           })}`
         : '';
+    const boundaryClass = isFrozenBoundary
+        ? frozenLeft !== null
+            ? FROZEN_COLUMN_BOUNDARY_CLASS
+            : FROZEN_FIELD_BOUNDARY_CLASS
+        : '';
+    const editingPositionClass = ctx.frozenOffsets.size > 0 ? 'relative z-[4]' : 'relative';
     const focusClass = !isFocused
         ? ''
         : isFrozen
@@ -296,7 +319,7 @@ export function DataGridCell({
                     ? {...style, left: frozenLeft ?? undefined, top: frozenTop ?? undefined}
                     : style
             }
-            className={`px-4 py-1.5 text-sm border-b border-r border-default last:border-r-0 font-result ${isEditing ? (isFrozen ? '' : 'relative') : `whitespace-nowrap truncate ${widthClassName}`} ${frozenClass} ${fkForPreview ? 'cursor-pointer' : 'cursor-text'} ${formatClass ? '' : stateClass} ${selectedColIndices.has(colIndex) || isInRange ? 'bg-accent-primary/15' : ''} ${focusClass} ${FIND_MATCH_CELL_CLASS} ${formatClass} ${className}`}
+            className={`px-4 ${cellDensityClass} text-sm border-b border-r border-default last:border-r-0 font-result ${isEditing ? (isFrozen ? '' : editingPositionClass) : `whitespace-nowrap truncate ${widthClassName}`} ${frozenClass} ${boundaryClass} ${fkForPreview ? 'cursor-pointer' : 'cursor-text'} ${formatClass ? '' : stateClass} ${selectedColIndices.has(colIndex) || isInRange ? 'bg-accent-primary/15' : ''} ${focusClass} ${FIND_MATCH_CELL_CLASS} ${formatClass} ${className}`}
             title={
                 // The hover tooltip would leak the real value of a masked cell.
                 !isEditing && !isMasked ? truncateCellPreview(formattedDisplay).text : ''
@@ -319,6 +342,27 @@ export function DataGridCell({
                 </span>
             ) : isEditing ? (
                 (() => {
+                    if (booleanValue !== undefined) {
+                        const editingBoolean = parseBooleanValue(editingValue);
+                        if (editingBoolean !== undefined) {
+                            return (
+                                <BooleanInput
+                                    name={colName}
+                                    value={editingBoolean}
+                                    nullLabel={nullLabel}
+                                    nullable={nullableColumns?.includes(colName)}
+                                    disabled={booleanDisabled}
+                                    onBlur={handleEditCommit}
+                                    onKeyDown={handleKeyDown}
+                                    onChange={(next) =>
+                                        commitEditWithValue(
+                                            booleanEditValue(next, cellValue, booleanType),
+                                        )
+                                    }
+                                />
+                            );
+                        }
+                    }
                     const colType = columnTypeMap?.get(colName);
                     if (colType && isGeometricType(colType)) {
                         return (
@@ -466,6 +510,31 @@ export function DataGridCell({
             ) : (
                 <>
                     {(() => {
+                        if (
+                            booleanValue !== undefined &&
+                            !isAutoIncrementPlaceholder &&
+                            !isDefaultValuePlaceholder
+                        ) {
+                            return (
+                                <span className={valueColorClass}>
+                                    <BooleanInput
+                                        name={colName}
+                                        value={booleanValue}
+                                        nullLabel={nullLabel}
+                                        nullable={nullableColumns?.includes(colName)}
+                                        disabled={booleanDisabled}
+                                        display
+                                        onChange={(next) =>
+                                            ctx.changeBooleanCell?.(
+                                                rowIndex,
+                                                colIndex,
+                                                booleanEditValue(next, cellValue, booleanType),
+                                            )
+                                        }
+                                    />
+                                </span>
+                            );
+                        }
                         if (isJsonCell) {
                             const isExpanded = expandedKind === 'json';
                             return (

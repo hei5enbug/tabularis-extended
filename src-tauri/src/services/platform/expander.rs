@@ -65,7 +65,10 @@ pub async fn restore_saved_secrets(
         if params.use_iam_auth.unwrap_or(false) {
             return Err(failure(ErrorCode::AuthRequired));
         }
-        if params.password.is_none() && params.save_in_keychain.unwrap_or(false) {
+        if params.password.is_none()
+            && params.save_in_keychain.unwrap_or(false)
+            && params.credential_profile_id.is_none()
+        {
             params.password = secrets.db_password(&id);
         }
         if params
@@ -153,6 +156,32 @@ impl ProfileConnectionResolver {
             expander,
         }
     }
+
+    /// Fills in the login of the shared credential profile a connection
+    /// references. A missing profile or password is an error, so a stale
+    /// inline login never takes over.
+    async fn with_credential_profile(
+        &self,
+        mut params: ConnectionParams,
+    ) -> ServiceResult<ConnectionParams> {
+        if params.credential_profile_id.is_none() {
+            return Ok(params);
+        }
+        let path = self.connections.path().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let file = crate::persistence::load_connections_file(&path)
+                .map_err(|_| failure(ErrorCode::AuthRequired))?;
+            crate::application::connections::resolve_credential_profile(
+                &mut params,
+                &file.credential_profiles,
+                crate::keychain_utils::find_credential_profile_db_password,
+            )
+            .map_err(|_| failure(ErrorCode::AuthRequired))?;
+            Ok(params)
+        })
+        .await
+        .map_err(|_| failure(ErrorCode::ResourceLimit))?
+    }
 }
 #[async_trait]
 impl ServiceConnectionResolver for ProfileConnectionResolver {
@@ -168,6 +197,7 @@ impl ServiceConnectionResolver for ProfileConnectionResolver {
         {
             return Err(failure(ErrorCode::InvalidArgument));
         }
+        let raw = self.with_credential_profile(raw).await?;
         let mut params = self.expander.expand(&raw, &connection.id).await?;
         if params.driver != connection.driver
             || params

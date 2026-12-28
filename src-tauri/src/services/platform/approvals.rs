@@ -340,6 +340,8 @@ impl ServiceApprovals {
             credential_ref: None,
             version: 0,
             allow_writes: false,
+            read_only: false,
+            approval_mode: None,
             auth_revision: String::new(),
         };
         let hash = value_hash(

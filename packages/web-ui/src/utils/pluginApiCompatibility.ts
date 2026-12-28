@@ -21,12 +21,6 @@ function compareVersions(left: SemanticVersion, right: SemanticVersion): number 
 }
 
 /**
- * 0.x host minors that also run bundles built for an older minor, because they only add optional
- * fields to it. Tabularis Extended's 0.2 adds the password-only hiding to the 0.1 contract.
- */
-const EXTENDED_ZERO_MINORS: Readonly<Record<number, number>> = {2: 1};
-
-/**
  * Check whether a host can execute a bundle built for the declared plugin API.
  * Legacy entries without a declaration remain supported. During the unstable
  * 0.x line, minor versions are treated as compatibility boundaries.
@@ -36,8 +30,13 @@ export function isPluginApiCompatible(hostVersion: string, requiredVersion?: str
     const host = parseSemanticVersion(hostVersion);
     const required = parseSemanticVersion(requiredVersion);
     if (!host || !required || host.major !== required.major) return false;
-    if (host.major === 0 && host.minor !== required.minor) {
-        return EXTENDED_ZERO_MINORS[host.minor] === required.minor;
-    }
+    // Both hosts retain the published 0.1.0/0.1.1 facade; 0.2 provider bundles
+    // cannot run in the sandbox until their scoped RPC and UI bridge is ported.
+    const retainedApi =
+        host.major === 0 &&
+        (host.minor === 2 || host.minor === 4) &&
+        required.minor === 1 &&
+        required.patch <= 1;
+    if (host.major === 0 && host.minor !== required.minor && !retainedApi) return false;
     return compareVersions(host, required) >= 0;
 }

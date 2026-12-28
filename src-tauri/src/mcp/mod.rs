@@ -3,8 +3,8 @@ use crate::ai_approval::{self, PendingApproval, PollOutcome};
 use crate::commands;
 use crate::config::{
     self, AppConfig, DEFAULT_AI_AUDIT_ENABLED, DEFAULT_AI_AUDIT_MAX_ENTRIES,
-    DEFAULT_AI_SESSION_GAP_MINUTES, DEFAULT_MCP_APPROVAL_MODE,
-    DEFAULT_MCP_APPROVAL_TIMEOUT_SECONDS, DEFAULT_MCP_PREFLIGHT_EXPLAIN,
+    DEFAULT_AI_SESSION_GAP_MINUTES, DEFAULT_MCP_APPROVAL_TIMEOUT_SECONDS,
+    DEFAULT_MCP_PREFLIGHT_EXPLAIN,
 };
 use crate::credential_cache;
 use crate::drivers::driver_trait::{DatabaseDriver, SqlDialect};
@@ -21,6 +21,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
+pub(crate) mod approval;
 mod cooldown;
 mod database_scope;
 pub mod install;
@@ -31,6 +32,7 @@ pub mod protocol;
 pub mod service_adapter;
 mod service_route;
 pub(crate) mod termination;
+use approval::{query_approval, QueryApproval};
 use cooldown::{DISABLE_CHECK_COOLDOWN, RELOAD_COOLDOWN};
 use database_scope::{reject_unsupported_database_override, select_listed_database};
 use keychain::{read_stored_secret, StoredSecret};
@@ -43,6 +45,8 @@ mod golden_tests;
 mod keychain_tests;
 #[cfg(test)]
 mod output_tests;
+#[cfg(test)]
+mod read_only_tests;
 #[cfg(test)]
 mod tests;
 
@@ -208,7 +212,10 @@ pub(crate) async fn expand_ssh_params_for_mcp_in(
 
     expanded.ssh_host = Some(ssh.host);
     expanded.ssh_port = Some(ssh.port);
-    expanded.ssh_user = Some(ssh.user);
+    expanded.ssh_user = Some(crate::application::tunnels::resolve_ssh_user(
+        expanded.ssh_user.as_deref(),
+        &ssh.user,
+    ));
     expanded.ssh_password = ssh.password;
     expanded.ssh_key_file = ssh.key_file;
     expanded.ssh_key_passphrase = ssh.key_passphrase;
@@ -307,12 +314,44 @@ async fn resolve_db_params(
     conn_id: &str,
 ) -> Result<(crate::models::SavedConnection, ConnectionParams), JsonRpcError> {
     let mut conn = find_connection(conn_id)?;
+    crate::application::read_only::prepare_params(&mut conn.params);
+
+    // A shared credential profile owns the login. Resolve it before the
+    // connection's own keychain entry so a missing profile or password fails
+    // here instead of silently using the connection password.
+    if conn.params.credential_profile_id.is_some() {
+        let mut params = conn.params.clone();
+        conn.params = tokio::task::spawn_blocking(move || {
+            let config_path = paths::resolve_connections_path(&paths::get_app_config_dir());
+            let file = persistence::load_connections_file(&config_path)?;
+            crate::application::connections::resolve_credential_profile(
+                &mut params,
+                &file.credential_profiles,
+                keychain_utils::find_credential_profile_db_password,
+            )?;
+            Ok::<_, String>(params)
+        })
+        .await
+        .map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e.to_string(),
+            data: None,
+        })?
+        .map_err(|e| JsonRpcError {
+            code: -32000,
+            message: e,
+            data: None,
+        })?;
+    }
 
     // Load DB password from keychain unless the connection uses IAM auth,
     // whose 15-min tokens must come from the `password` field on every
     // connect — never from the keychain, where a stale token would survive.
     let iam_auth = conn.params.use_iam_auth.unwrap_or(false);
-    if !iam_auth && conn.params.save_in_keychain.unwrap_or(false) {
+    if !iam_auth
+        && conn.params.save_in_keychain.unwrap_or(false)
+        && conn.params.credential_profile_id.is_none()
+    {
         let id = conn.id.clone();
         let pwd = tokio::task::spawn_blocking(move || keychain_utils::find_db_password(&id))
             .await
@@ -404,18 +443,11 @@ pub(crate) async fn register_drivers_for_mcp() {
     }
 }
 
-/// Resolve the driver for an MCP-known connection. Returns the connection,
-/// the resolved DB params, and the registered driver. Errors with a JSON-RPC
-/// payload: see [`resolve_driver_for_params`] for how a registry miss (e.g.
-/// the plugin failed to load, or was never installed) versus a registered
-/// driver's own resolution failure are each surfaced.
-///
-/// `active_ids` is the caller's already-loaded `active_external_drivers`
-/// (see [`resolve_driver_for_params`]) — passed through rather than
-/// re-reading it here, since every caller already has an `AppConfig` in hand
-/// or loads one anyway.
+/// Resolve the saved connection, select the requested database, then bind the
+/// driver to the actual target. Connection metadata may tighten its policy.
 async fn resolve_db_driver(
     conn_id: &str,
+    database: Option<&Value>,
     active_ids: Option<&[String]>,
 ) -> Result<
     (
@@ -425,75 +457,62 @@ async fn resolve_db_driver(
     ),
     JsonRpcError,
 > {
-    let (conn, db_params) = resolve_db_params(conn_id).await?;
-    let driver = resolve_driver_for_params(&db_params, active_ids).await?;
+    let (conn, mut db_params) = resolve_db_params(conn_id).await?;
+    let driver = resolve_driver_for_params(&mut db_params, database, active_ids).await?;
     Ok((conn, db_params, driver))
 }
 
-/// Resolve the registered driver for `db_params`, rescanning installed
-/// plugins against the latest on-disk config once and retrying on a
-/// registry miss. Split out from [`resolve_db_driver`] so this retry logic
-/// is testable against a bare [`ConnectionParams`], without needing a
-/// resolvable [`crate::models::SavedConnection`].
-///
-/// `active_ids` is the caller's `active_external_drivers` (`None` means "no
-/// explicit preference saved" — see [`plugins::manager::load_plugins`]'s doc
-/// comment). Taken as a parameter rather than read from disk here so this
-/// function stays a pure function of its inputs plus the driver registry —
-/// callers already have an `AppConfig` in hand (or load one anyway), so this
-/// avoids a redundant disk read on every call.
+/// Refresh the registry if needed, then select the database override before
+/// discovering connection metadata. File/folder/single-database constraints
+/// are static manifest fields; connection metadata cannot change them.
 async fn resolve_driver_for_params(
-    db_params: &ConnectionParams,
+    db_params: &mut ConnectionParams,
+    database: Option<&Value>,
     active_ids: Option<&[String]>,
 ) -> Result<Arc<dyn DatabaseDriver>, JsonRpcError> {
-    // Reconciles the registry against `active_ids` before every lookup —
-    // not just on a miss, unlike the rescan-on-miss below. A driver that was
-    // disabled or uninstalled elsewhere keeps resolving successfully, so it
-    // never produces the miss that rescan relies on to notice anything
-    // (issue #787). Gated by its own cooldown, independent of
-    // `RELOAD_COOLDOWN` below: sharing one timer would let a busy reconcile
-    // check consume the cooldown budget a genuine registry-miss rescan needs
-    // to stay responsive.
+    let driver = registered_driver(&db_params.driver, active_ids).await?;
+    reject_unsupported_database_override(
+        database.and_then(Value::as_str),
+        &driver.manifest().capabilities,
+    )?;
+    select_database(database, &driver, db_params).await?;
+    bind_driver(driver, db_params).await
+}
+
+/// The registered driver `driver_id`, after refreshing the registry if needed.
+async fn registered_driver(
+    driver_id: &str,
+    active_ids: Option<&[String]>,
+) -> Result<Arc<dyn DatabaseDriver>, JsonRpcError> {
+    // Reconcile even on a registry hit so a disabled/uninstalled driver stops
+    // resolving. Keep the disable check and the rescan-on-miss throttles separate.
     if DISABLE_CHECK_COOLDOWN.elapsed() {
         driver_registry::reconcile_active_drivers(active_ids).await;
     }
 
-    match driver_registry::get_connection_driver(db_params).await {
-        Ok(driver) => return Ok(driver),
-        // The id has a registered driver, so this failure came from
-        // `for_connection` itself (e.g. a `get_connection_metadata` RPC
-        // error) rather than a registry miss — rescanning plugins on disk
-        // wouldn't change that, so surface the error directly instead of
-        // paying for a pointless rescan and a repeat of the same failing
-        // RPC call.
-        Err(message)
-            if driver_registry::get_driver(&db_params.driver)
-                .await
-                .is_some() =>
-        {
-            return Err(JsonRpcError {
-                code: -32000,
-                message,
-                data: None,
-            });
-        }
-        Err(_) => {}
-    }
-
-    // Not found in the in-memory registry populated at startup: this
-    // subprocess may have been running since before the plugin was
-    // installed/enabled, or before a connection was migrated to it (issue
-    // #783). The GUI hot-registers such changes in-process, but this
-    // standalone subprocess has no way to observe them — rescan installed
-    // plugins against the latest on-disk config once and retry before
-    // giving up. Rate-limited so a connection whose driver id is genuinely
-    // wrong (typo, never-installed plugin) can't force a filesystem scan on
-    // every single call from a tight retry loop.
-    if RELOAD_COOLDOWN.elapsed() {
+    let mut driver = driver_registry::get_driver(driver_id).await;
+    if driver.is_none() && RELOAD_COOLDOWN.elapsed() {
+        // A long-lived MCP process can be older than the installed plugins.
         plugins::manager::reload_plugins_from_disk_config().await;
+        driver = driver_registry::get_driver(driver_id).await;
     }
-    driver_registry::get_connection_driver(db_params)
+    driver.ok_or_else(|| JsonRpcError {
+        code: -32000,
+        message: format!("Unsupported driver: {driver_id}"),
+        data: None,
+    })
+}
+
+/// Bind `driver` to the target `db_params` names.
+async fn bind_driver(
+    driver: Arc<dyn DatabaseDriver>,
+    db_params: &ConnectionParams,
+) -> Result<Arc<dyn DatabaseDriver>, JsonRpcError> {
+    // A failure in discovery is not a registry miss and should not be retried.
+    driver
+        .for_connection(db_params)
         .await
+        .map(|bound| bound.unwrap_or(driver))
         .map_err(|message| JsonRpcError {
             code: -32000,
             message,
@@ -679,7 +698,8 @@ async fn handle_read_resource(params: Option<Value>) -> Result<Value, JsonRpcErr
         // Resolve through the same path as the tools so keychain passwords and
         // SSH tunnels are applied — not just the raw saved params.
         let active_ids = config::load_config_from_disk().active_external_drivers;
-        let (_conn, params, driver) = resolve_db_driver(conn_id, active_ids.as_deref()).await?;
+        let (_conn, params, driver) =
+            resolve_db_driver(conn_id, None, active_ids.as_deref()).await?;
         let schema = resolve_default_schema(&driver, None);
         let tables = driver
             .get_tables(&params, schema)
@@ -958,13 +978,13 @@ fn database_schema() -> Value {
 
 /// Applies a caller-chosen `database` to this call's parameters. The name
 /// must be one the driver lists for the connection; the saved connection is
-/// never changed.
+/// never changed. An absent or `null` argument keeps the saved selection.
 async fn select_database(
-    args: &serde_json::Map<String, Value>,
+    requested: Option<&Value>,
     driver: &Arc<dyn DatabaseDriver>,
     params: &mut ConnectionParams,
 ) -> Result<(), JsonRpcError> {
-    let Some(requested) = args.get("database") else {
+    let Some(requested) = requested.filter(|value| !value.is_null()) else {
         return Ok(());
     };
     let invalid = |message: &str| JsonRpcError {
@@ -1104,13 +1124,15 @@ async fn tool_list_tables(
 
     audit.connection_id = Some(conn_id.to_string());
 
-    let (conn, mut db_params, driver) =
-        resolve_db_driver(conn_id, config.active_external_drivers.as_deref()).await?;
-    audit.connection_name = Some(conn.name.clone());
     let database = database_arg(args);
     audit.database = database.map(str::to_string);
-    reject_unsupported_database_override(database, &driver.manifest().capabilities)?;
-    select_database(args, &driver, &mut db_params).await?;
+    let (conn, db_params, driver) = resolve_db_driver(
+        conn_id,
+        args.get("database"),
+        config.active_external_drivers.as_deref(),
+    )
+    .await?;
+    audit.connection_name = Some(conn.name.clone());
 
     let effective_schema = resolve_default_schema(&driver, schema);
     audit.effective_database = effective_database(&db_params);
@@ -1147,7 +1169,7 @@ async fn tool_list_databases(
     audit.connection_id = Some(conn_id.to_string());
 
     let (conn, db_params, driver) =
-        resolve_db_driver(conn_id, config.active_external_drivers.as_deref()).await?;
+        resolve_db_driver(conn_id, None, config.active_external_drivers.as_deref()).await?;
     audit.connection_name = Some(conn.name.clone());
 
     let databases = driver
@@ -1189,13 +1211,15 @@ async fn tool_describe_table(
 
     audit.connection_id = Some(conn_id.to_string());
 
-    let (conn, mut db_params, driver) =
-        resolve_db_driver(conn_id, config.active_external_drivers.as_deref()).await?;
-    audit.connection_name = Some(conn.name.clone());
     let database = database_arg(args);
     audit.database = database.map(str::to_string);
-    reject_unsupported_database_override(database, &driver.manifest().capabilities)?;
-    select_database(args, &driver, &mut db_params).await?;
+    let (conn, db_params, driver) = resolve_db_driver(
+        conn_id,
+        args.get("database"),
+        config.active_external_drivers.as_deref(),
+    )
+    .await?;
+    audit.connection_name = Some(conn.name.clone());
 
     let effective_schema = resolve_default_schema(&driver, schema);
     audit.effective_database = effective_database(&db_params);
@@ -1217,38 +1241,6 @@ async fn tool_describe_table(
     });
 
     tool_result_reporting(&result, "result", args, audit, format)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum RunQueryGate {
-    BlockedReadonly,
-    NeedsApproval,
-    Run,
-}
-
-fn approval_mode_of(config: &AppConfig) -> String {
-    config
-        .mcp_approval_mode
-        .clone()
-        .unwrap_or_else(|| DEFAULT_MCP_APPROVAL_MODE.to_string())
-}
-
-/// Read-only enforcement (fail-closed: anything but a proven select counts as
-/// a write) followed by the approval gate.
-fn run_query_gate(kind: &str, readonly: bool, approval_mode: &str) -> RunQueryGate {
-    if readonly && kind != "select" {
-        return RunQueryGate::BlockedReadonly;
-    }
-    let needs_approval = match approval_mode {
-        "off" => false,
-        "all" => true,
-        _ => kind != "select",
-    };
-    if needs_approval {
-        RunQueryGate::NeedsApproval
-    } else {
-        RunQueryGate::Run
-    }
 }
 
 /// The read-only refusal for `subject` ("Query" or "Edited query"). A query
@@ -1297,23 +1289,35 @@ async fn tool_run_query(
     audit.connection_id = Some(conn_id.to_string());
     audit.query = Some(query.to_string());
     // Dialect-agnostic first, so the audit entry has a kind even when the
-    // connection cannot be resolved; refined below once the driver's
-    // `sql_dialect` / `sql_syntax` are known.
+    // connection cannot be resolved; refined below once the driver is known.
     audit.query_kind = Some(ai_activity::classify_query_kind(query).to_string());
 
     let schema = args.get("schema").and_then(|v| v.as_str());
-    let (conn, mut db_params, driver) =
-        resolve_db_driver(conn_id, config.active_external_drivers.as_deref()).await?;
-    let capabilities = driver.manifest().capabilities.clone();
-    let kind = ai_activity::classify_query_kind_for_capabilities(query, Some(&capabilities));
-    audit.query_kind = Some(kind.to_string());
+    let (conn, mut db_params) = resolve_db_params(conn_id).await?;
     audit.connection_name = Some(conn.name.clone());
+    let driver =
+        registered_driver(&db_params.driver, config.active_external_drivers.as_deref()).await?;
     let database = database_arg(args);
     audit.database = database.map(str::to_string);
     // File, folder and single-database drivers reject the name before any driver access.
-    reject_unsupported_database_override(database, &capabilities)?;
+    reject_unsupported_database_override(database, &driver.manifest().capabilities)?;
 
-    if approval_mode_of(config) != "all" {
+    let approval_for = |kind: &str| {
+        query_approval(
+            config.mcp_approval_mode.as_deref(),
+            conn.params.mcp_approval_mode.flatten(),
+            kind,
+        )
+    };
+    // Only the "all" mode asks before a read.
+    if approval_for("select") != QueryApproval::Required {
+        audit.query_kind = Some(
+            ai_activity::classify_query_kind_for_capabilities(
+                query,
+                Some(&driver.manifest().capabilities),
+            )
+            .to_string(),
+        );
         let request = service_route::Request {
             connection: &conn.id,
             query,
@@ -1338,13 +1342,34 @@ async fn tool_run_query(
         }
     }
 
-    select_database(args, &driver, &mut db_params).await?;
+    select_database(args.get("database"), &driver, &mut db_params).await?;
+    let driver = bind_driver(driver, &db_params).await?;
     audit.effective_database = effective_database(&db_params);
     audit.effective_schema = schema.map(str::to_owned);
+    let capabilities = driver.manifest().capabilities.clone();
+
+    // Classified after the database override so a driver that classifies its
+    // own language sees the same connection the query will run against. SQL
+    // drivers are read here as before; see `application::read_only` for the
+    // rest. The same verdict feeds the saved connection's read-only policy
+    // below, the MCP read-only mode and the approval gate.
+    let kind =
+        crate::application::read_only::classify_query(driver.as_ref(), &db_params, query).await;
+    audit.query_kind = Some(kind.to_string());
 
     // Read-only enforcement (fail-closed: unknown counts as write).
-    let readonly = config::is_connection_readonly(config, &conn.id);
-    if run_query_gate(kind, readonly, &approval_mode_of(config)) == RunQueryGate::BlockedReadonly {
+    crate::application::read_only::validate_kind(&db_params, &capabilities, kind).map_err(
+        |message| {
+            audit.status = "blocked_readonly".to_string();
+            audit.error = Some(message.clone());
+            JsonRpcError {
+                code: -32000,
+                message,
+                data: None,
+            }
+        },
+    )?;
+    if config::is_connection_readonly(config, &conn.id) && kind != "select" {
         audit.status = "blocked_readonly".to_string();
         let msg = readonly_refusal("Query", kind);
         audit.error = Some(msg.clone());
@@ -1355,13 +1380,14 @@ async fn tool_run_query(
         });
     }
 
-    // Approval gate
-    let needs_approval =
-        run_query_gate(kind, readonly, &approval_mode_of(config)) == RunQueryGate::NeedsApproval;
+    let approval = approval_for(kind);
 
+    // What will run, and what it was classified as. An edit made during
+    // approval replaces both, so the two never describe different texts.
     let mut effective_query: String = query.to_string();
+    let mut effective_kind = kind;
 
-    if needs_approval {
+    if approval == QueryApproval::Required {
         // Fail fast if the GUI is not running — otherwise we'd queue a
         // pending approval that nobody can approve and wait the full
         // `mcp_approval_timeout_seconds` (default 120s) for nothing.
@@ -1390,13 +1416,9 @@ async fn tool_run_query(
             match preflight::preflight_skip_reason(kind, query, &capabilities) {
                 Some(reason) => (None, Some(reason)),
                 None => {
-                    let outcome = preflight::preflight_explain(
-                        &conn.params.driver,
-                        &db_params,
-                        query,
-                        schema,
-                    )
-                    .await;
+                    let outcome =
+                        preflight::preflight_explain(driver.as_ref(), &db_params, query, schema)
+                            .await;
                     (outcome.plan, outcome.error)
                 }
             }
@@ -1456,10 +1478,13 @@ async fn tool_run_query(
                         // payload) and slip past the gate that runs against
                         // the *original* query above.
                         effective_query = edited.to_string();
-                        let new_kind = ai_activity::classify_query_kind_for_capabilities(
+                        let new_kind = crate::application::read_only::classify_query(
+                            driver.as_ref(),
+                            &db_params,
                             &effective_query,
-                            Some(&capabilities),
-                        );
+                        )
+                        .await;
+                        effective_kind = new_kind;
                         audit.query = Some(effective_query.clone());
                         audit.query_kind = Some(new_kind.to_string());
 
@@ -1529,12 +1554,20 @@ async fn tool_run_query(
         }
     }
 
-    // A query that reached this point without the user approving it is only
-    // here because it was classified as a read, and so is anything sent to a
-    // read-only connection. Classification cannot see what a function call
-    // does, so have the database refuse writes too.
-    let run_read_only = config::is_connection_readonly(config, &conn.id)
-        || (approval_mode_of(config) != "off" && !needs_approval);
+    // Enforce the connection policy against the final text, including approval edits.
+    crate::application::read_only::validate_kind(&db_params, &capabilities, effective_kind)
+        .map_err(|message| {
+            audit.status = "blocked_readonly".to_string();
+            JsonRpcError {
+                code: -32000,
+                message,
+                data: None,
+            }
+        })?;
+    let run_read_only =
+        crate::application::read_only::connection_is_read_only(&db_params, &capabilities)
+            || config::is_connection_readonly(config, &conn.id)
+            || approval == QueryApproval::ProtectedRead;
     let execution = async {
         if run_read_only {
             driver

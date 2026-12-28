@@ -101,7 +101,7 @@ describe('PluginSlotProvider', () => {
                 {
                     slot: 'sidebar.footer.actions',
                     module: 'ui/index.js',
-                    api_version: '0.2.0',
+                    api_version: '0.4.2',
                 },
             ],
         });
@@ -130,6 +130,48 @@ describe('PluginSlotProvider', () => {
             'example-plugin',
             'ui/index.js',
         );
+    });
+
+    // Fork-owned bundles run in the main window, whose plugin API stays at 0.2.
+    it('메인 창에서 도는 fork 확장은 API 0.2.0 번들도 등록된다', async () => {
+        // given
+        let registry: PluginSlotRegistryType | undefined;
+        clientMock.call.mockResolvedValue({
+            id: 'spatial',
+            name: 'Spatial',
+            version: '0.1.0',
+            description: 'Fixture',
+            default_port: null,
+            capabilities: {},
+            ui_extensions: [
+                {
+                    slot: 'data-grid.toolbar.actions',
+                    module: 'ui/index.js',
+                    api_version: '0.2.0',
+                },
+            ],
+        });
+        clientMock.readPluginAsset.mockResolvedValue(
+            'var __tabularis_plugin__ = function SpatialFixture() { return null; };',
+        );
+        const activeSettings = {
+            ...settingsValue,
+            settings: {...DEFAULT_SETTINGS, activeExternalDrivers: ['spatial']},
+        };
+        // when
+        renderWithSettings(
+            <PluginSlotProvider>
+                <RegistryConsumer
+                    onRegistry={(value) => {
+                        registry = value;
+                    }}
+                />
+            </PluginSlotProvider>,
+            activeSettings,
+        );
+        // then
+        await waitFor(() => expect(registry?.contributions).toHaveLength(1));
+        expect(registry!.contributions[0].component.name).toBe('SpatialFixture');
     });
 
     // Catches the host's 0.2 check rejecting a bundle scaffolded for the 0.4 sandbox guest.

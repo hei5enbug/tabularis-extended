@@ -10,6 +10,9 @@ export {
     usePluginQuery,
     usePluginService,
     usePluginAssets,
+    usePluginRpc,
+    usePluginAccount,
+    usePluginWorkspace,
     usePluginConnection,
     usePluginToast,
     usePluginSetting,
@@ -17,7 +20,11 @@ export {
     usePluginModal,
     usePluginTheme,
     openUrl,
+    copyText,
+    saveFile,
     exchangeGoogleOAuthToken,
+    publishPluginEvent,
+    usePluginEvent,
 } from './hooks';
 
 export {getHost, assertHostCompat} from './host';
@@ -43,6 +50,7 @@ export type {
     PluginQueryResult,
     GoogleOAuthTokenRequest,
     GoogleOAuthTokenResponse,
+    PluginSaveFileOptions,
     PluginTranslator,
     TabularisHostApi,
     UsePluginQueryReturn,
@@ -54,9 +62,33 @@ export type {
     PluginMapApplyAck,
     ServiceRequest,
     ServiceResponse,
+    UsePluginRpcReturn,
+    UsePluginAccountReturn,
+    PluginAccountImportResult,
     UsePluginConnectionReturn,
     UsePluginToastReturn,
     UsePluginSettingReturn,
     UsePluginModalReturn,
     UsePluginThemeReturn,
+} from './types';
+
+export {
+    PluginConnectionAction,
+    PluginWorkspaceShell,
+    PluginExplorerSection,
+    PluginDataGrid,
+    PluginResourceList,
+    PluginCodeEditor,
+    PluginSelect,
+} from './components';
+export type {
+    PluginConnectionActionProps,
+    PluginExplorerSectionProps,
+    PluginDataGridProps,
+    PluginResourceListProps,
+    PluginCodeEditorProps,
+    PluginSelectProps,
+    PluginWorkspaceShellProps,
+    OpenPluginWorkspaceOptions,
+    UsePluginWorkspaceReturn,
 } from './types';

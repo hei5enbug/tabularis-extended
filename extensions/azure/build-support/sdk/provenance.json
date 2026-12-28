@@ -23,9 +23,9 @@
     },
     {
       "path": "packages/plugin-api/CHANGELOG.md",
-      "sha256": "0f8ca2fee58cac4ba2a451939ccd45cc0fc1cdbbe623cd565aacd0e9f4e14bd2",
-      "size": 371,
-      "origin_sha256": "0f8ca2fee58cac4ba2a451939ccd45cc0fc1cdbbe623cd565aacd0e9f4e14bd2"
+      "sha256": "d2fd49c5f7849f9a2393c008c213cfe628c4e79aee47c127a1a92be573cf25d3",
+      "size": 1382,
+      "origin_sha256": "d2fd49c5f7849f9a2393c008c213cfe628c4e79aee47c127a1a92be573cf25d3"
     },
     {
       "path": "packages/plugin-api/LICENSE",
@@ -35,21 +35,27 @@
     },
     {
       "path": "packages/plugin-api/README.md",
-      "sha256": "3357636f94067723b2908e06c72d4e7822ebe0650e7afb20eee6ad13330eda28",
-      "size": 4982,
-      "origin_sha256": "3357636f94067723b2908e06c72d4e7822ebe0650e7afb20eee6ad13330eda28"
+      "sha256": "339378444a90a37216830a47801e94ec958f8c8d45770c90beb69c75b2547a4b",
+      "size": 15186,
+      "origin_sha256": "339378444a90a37216830a47801e94ec958f8c8d45770c90beb69c75b2547a4b"
     },
     {
       "path": "packages/plugin-api/package.json",
-      "sha256": "43160e100d22be8f3c35ce5f7b84144dbc804e4a64ea9e5f4fc53a5d62d57adb",
-      "size": 1241,
-      "origin_sha256": "6916165c26eb3a1ec9d91c6e54fae6835d28d22092bde92ac2c459ea95a03037"
+      "sha256": "f9e52798f50576591a14b52ee191d40b65eab5a332cc406129513e5eaeb7ab7d",
+      "size": 1222,
+      "origin_sha256": "17443d86791a9e8d9a2acb22cdcdfa078cbe74c6ed401e081cc0b414c0f43a6b"
+    },
+    {
+      "path": "packages/plugin-api/src/components.ts",
+      "sha256": "2e08e95e8af4bf26e408de04cd52dfa7f7a153e2befa7d49513fcc8f06544146",
+      "size": 1730,
+      "origin_sha256": "2e08e95e8af4bf26e408de04cd52dfa7f7a153e2befa7d49513fcc8f06544146"
     },
     {
       "path": "packages/plugin-api/src/hooks.ts",
-      "sha256": "8d47b928f9a62e11df3c02ae8ae6cb35925b3d0e802d3a7a655c510819d10722",
-      "size": 2772,
-      "origin_sha256": "8d47b928f9a62e11df3c02ae8ae6cb35925b3d0e802d3a7a655c510819d10722"
+      "sha256": "abd5ee1f51bca71bd2c783e30d034fb7de43e6d088dc2caae8a938c57b02ede6",
+      "size": 4580,
+      "origin_sha256": "abd5ee1f51bca71bd2c783e30d034fb7de43e6d088dc2caae8a938c57b02ede6"
     },
     {
       "path": "packages/plugin-api/src/host.ts",
@@ -59,27 +65,27 @@
     },
     {
       "path": "packages/plugin-api/src/index.ts",
-      "sha256": "f67f7ff893a9fbc9edc327eec1d1c35a764e47c99f187578f4e71a6d69464a1a",
-      "size": 1418,
-      "origin_sha256": "f67f7ff893a9fbc9edc327eec1d1c35a764e47c99f187578f4e71a6d69464a1a"
+      "sha256": "bf2f20d86886915c1885c04dbbedb76221b227284249b84599f556fcf8871104",
+      "size": 2156,
+      "origin_sha256": "bf2f20d86886915c1885c04dbbedb76221b227284249b84599f556fcf8871104"
     },
     {
       "path": "packages/plugin-api/src/slots.ts",
-      "sha256": "c7a541d839854dd0ee10a2251267ffdd66bc089e0715d63af48686178f3ff0f1",
-      "size": 7590,
-      "origin_sha256": "c7a541d839854dd0ee10a2251267ffdd66bc089e0715d63af48686178f3ff0f1"
+      "sha256": "9ca76ee492b145db1ee5dc19728abcd1940875493387768469399a78cc0af9d7",
+      "size": 8437,
+      "origin_sha256": "9ca76ee492b145db1ee5dc19728abcd1940875493387768469399a78cc0af9d7"
     },
     {
       "path": "packages/plugin-api/src/types.ts",
-      "sha256": "278414b56464da83606b691d720ea695bc64e1e601382f9f16b05d052439c95c",
-      "size": 5716,
-      "origin_sha256": "278414b56464da83606b691d720ea695bc64e1e601382f9f16b05d052439c95c"
+      "sha256": "0386b084b21a6391a25511e6c0623f2f32d7c11e3ab54263e33723e546e7711f",
+      "size": 11681,
+      "origin_sha256": "0386b084b21a6391a25511e6c0623f2f32d7c11e3ab54263e33723e546e7711f"
     },
     {
       "path": "packages/plugin-api/src/version.ts",
-      "sha256": "e8936ba65b886dcc08d03873825ca0b0aa217167277466240933525e8840f344",
-      "size": 483,
-      "origin_sha256": "e8936ba65b886dcc08d03873825ca0b0aa217167277466240933525e8840f344"
+      "sha256": "94cdfb35d379c18fc2f525a148a71d5782cab32fffc598c754800ea99f52aa21",
+      "size": 479,
+      "origin_sha256": "94cdfb35d379c18fc2f525a148a71d5782cab32fffc598c754800ea99f52aa21"
     },
     {
       "path": "packages/plugin-api/tsconfig.json",

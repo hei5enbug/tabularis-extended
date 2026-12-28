@@ -16,8 +16,7 @@
 use serde_json::Value;
 
 use crate::drivers::common::check_explainable_statement;
-use crate::drivers::driver_trait::DriverCapabilities;
-use crate::drivers::registry as driver_registry;
+use crate::drivers::driver_trait::{DatabaseDriver, DriverCapabilities};
 use crate::models::ConnectionParams;
 
 /// Result of a pre-flight EXPLAIN attempt.
@@ -32,8 +31,13 @@ pub struct PreflightOutcome {
 /// a single `select` or `write` statement is explained: `unknown` covers
 /// multi-statement payloads and statements such as `ANALYZE …` that a
 /// prefixed `EXPLAIN` would turn into an executing `EXPLAIN ANALYZE`, and DDL
-/// has no plan. The statement is also checked as the driver lexes it
-/// ([`check_explainable_statement`]).
+/// has no plan.
+///
+/// For a driver read as SQL the statement is also checked as the driver lexes
+/// it ([`check_explainable_statement`]), so a `;` tail or an `ANALYZE` prefix
+/// never reaches its EXPLAIN. A driver with `query_classification` speaks a
+/// language the host cannot read; there the verdict of its own parser is the
+/// authority, as it is for the read-only policies.
 pub fn preflight_skip_reason(
     kind: &str,
     query: &str,
@@ -44,6 +48,9 @@ pub fn preflight_skip_reason(
             "pre-flight EXPLAIN only runs on a single SELECT or DML statement".to_string(),
         );
     }
+    if capabilities.query_classification {
+        return None;
+    }
     check_explainable_statement(query, capabilities)
         .err()
         .map(|error| format!("pre-flight EXPLAIN skipped: {error}"))
@@ -53,21 +60,12 @@ pub fn preflight_skip_reason(
 ///
 /// Callers must check [`preflight_skip_reason`] first.
 pub async fn preflight_explain(
-    driver: &str,
+    driver: &dyn DatabaseDriver,
     params: &ConnectionParams,
     query: &str,
     schema: Option<&str>,
 ) -> PreflightOutcome {
-    let registered = match driver_registry::get_driver(driver).await {
-        Some(d) => d,
-        None => {
-            return PreflightOutcome {
-                plan: None,
-                error: Some(format!("EXPLAIN not supported for driver: {}", driver)),
-            };
-        }
-    };
-    let plan_result = registered.explain_query(params, query, false, schema).await;
+    let plan_result = driver.explain_query(params, query, false, schema).await;
 
     match plan_result {
         Ok(plan) => match serde_json::to_value(&plan) {

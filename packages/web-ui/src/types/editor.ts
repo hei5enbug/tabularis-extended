@@ -1,5 +1,6 @@
 import type {ForeignKey} from './schema';
 import type {GridHistory} from '@/utils/gridUndo';
+import type {LinkedFileRef} from './linkedFolders';
 
 export type {ForeignKey};
 
@@ -104,6 +105,9 @@ export interface QueryResultEntry {
     page: number;
     activeTable: string | null;
     pkColumns: string[] | null;
+    /** Set on entries split from one statement's several result sets (e.g. a
+     * MySQL `CALL`): re-running `query` would not yield this set alone. */
+    fromResultSets?: boolean;
     /// Rows a Run All statement returned, captured while the batch's session
     /// state was live. Set for paged batch results: page changes slice this
     /// instead of re-running the statement (#205).
@@ -129,7 +133,7 @@ export type AutoRefreshInterval = 0 | 5000 | 10000 | 30000 | 60000;
 export interface Tab {
     id: string;
     title: string;
-    type: 'console' | 'table' | 'query_builder' | 'notebook' | 'users';
+    type: 'console' | 'table' | 'query_builder' | 'notebook' | 'users' | 'plugin-workspace';
     query: string;
     result: QueryResult | null;
     error: string;
@@ -164,6 +168,7 @@ export interface Tab {
     pageSize?: number; // Per-tab rows-per-page override; 0 = fetch all rows (no pagination); unset = follow the global setting
     queryParams?: Record<string, string>; // Saved values for query parameters
     schema?: string; // Schema name (PostgreSQL) for query reconstruction
+    pendingLocation?: {lineNumber: number; columnNumber: number};
     /** Database name for a schema-based multi-db driver browsing several
      * databases on one connection (see isSchemaBasedMultiDb). Distinct from
      * `schema` — unlike MySQL's flat multi-db mode, which reuses `schema` to
@@ -173,12 +178,16 @@ export interface Tab {
     materialized?: boolean; // Grid data is read-only (e.g. materialized views: only REFRESH writes)
     results?: QueryResultEntry[];
     activeResultId?: string;
+    pluginId?: string; // Owner of a plugin workspace tab
+    workspaceId?: string; // Stable plugin-owned workspace identifier
     notebookId?: string; // Reference to notebook file in config dir
     notebookState?: NotebookState; // Deprecated: kept for migration of old tabs
     sourceFilePath?: string;
     /** Content last read from / written to `sourceFilePath`; dirty = query differs from it. */
     sourceFileContent?: string;
     sourceFileDirty?: boolean;
+    /** Set when the file was opened from a linked folder: saves go through the link and check `version`. */
+    sourceFileLink?: LinkedFileRef;
     /** Pinned tabs come first in the tab bar, and bulk close actions skip them. */
     pinned?: boolean;
 }

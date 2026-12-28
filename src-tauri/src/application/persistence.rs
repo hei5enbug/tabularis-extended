@@ -173,6 +173,26 @@ pub fn save_config(runtime: &RuntimeContext, update: AppConfig) -> Result<AppCon
     Ok(saved)
 }
 
+/// Seed migrated plugin fields under the same lock as ordinary config writes.
+/// Existing values and unrelated plugins always win over migration defaults.
+pub fn merge_missing_plugin_settings(
+    runtime: &RuntimeContext,
+    plugin_id: &str,
+    defaults: HashMap<String, Value>,
+) -> Result<AppConfig, String> {
+    update_config(runtime, |config| {
+        let settings = &mut config
+            .plugins
+            .get_or_insert_with(HashMap::new)
+            .entry(plugin_id.to_string())
+            .or_default()
+            .settings;
+        for (key, value) in defaults {
+            settings.entry(key).or_insert(value);
+        }
+    })
+}
+
 pub fn set_selected_schemas(
     runtime: &RuntimeContext,
     connection_id: String,
@@ -287,12 +307,16 @@ fn merge_config(existing: &mut AppConfig, update: AppConfig) {
         column_masking_overrides,
         column_masking_patterns,
         result_zebra_stripes,
+        result_grid_density,
+        tab_layout,
+        connection_color_bar,
         row_editor_follow_selection,
         group_sidebar_connections_by_folder,
         sticky_column_headers,
         default_sort_direction,
         plugin_shutdown_grace_seconds,
         editor_highlight_invisible_characters,
+        editor_render_whitespace,
         autocomplete_keyword_case,
         sql_diagnostics_enabled,
         theme,
@@ -303,9 +327,11 @@ fn merge_config(existing: &mut AppConfig, update: AppConfig) {
         result_page_size,
         font_family,
         font_size,
+        interface_scale,
         result_color_by_type,
         result_type_colors,
         ai_enabled,
+        ai_inline_completion_enabled,
         ai_provider,
         ai_model,
         ai_custom_models,
@@ -338,9 +364,12 @@ fn merge_config(existing: &mut AppConfig, update: AppConfig) {
         editor_line_height,
         editor_tab_size,
         editor_word_wrap,
+        editor_minimap,
         editor_show_line_numbers,
         editor_accept_suggestion_on_enter,
+        editor_vim_mode,
         run_statement_under_cursor,
+        editor_statement_run_buttons,
         safety_confirmation_delay_enabled,
         notify_long_queries,
         notify_long_queries_threshold_sec,
@@ -352,6 +381,7 @@ fn merge_config(existing: &mut AppConfig, update: AppConfig) {
         formatter_lines_between_queries,
         formatter_dense_operators,
         ping_interval,
+        auto_reconnect,
         query_history_max_entries,
         show_welcome,
         start_maximized,

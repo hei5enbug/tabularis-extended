@@ -55,6 +55,8 @@ pub fn build_payload(
         ssh_connections: Vec::new(),
         k8s_connections: Vec::new(),
         tags: Vec::new(),
+        credential_profiles: Vec::new(),
+        credential_profile_secrets: HashMap::new(),
         plugin_secrets: HashMap::new(),
     };
 
@@ -227,6 +229,7 @@ fn build_connection(
         tag_ids: None,
         environment: None,
         revision: crate::models::INITIAL_REVISION,
+        managed: false,
     };
     (saved, ssh_record)
 }
@@ -251,6 +254,7 @@ mod tests {
             ssh: None,
             ssl: None,
             group_name: Some("Work".to_string()),
+            warnings: Vec::new(),
         }
     }
 

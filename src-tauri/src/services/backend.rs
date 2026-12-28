@@ -22,6 +22,10 @@ pub struct SavedConnection {
     pub credential_ref: Option<String>,
     pub version: u64,
     pub allow_writes: bool,
+    /// The connection-wide write policy; no caller may write while it is set.
+    pub read_only: bool,
+    /// The connection's own MCP approval mode, which replaces the profile's.
+    pub approval_mode: Option<super::policy::ApprovalMode>,
     pub auth_revision: String,
 }
 

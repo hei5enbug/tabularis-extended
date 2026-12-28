@@ -12,6 +12,7 @@ import {
 } from '@/utils/serviceQuery';
 import type {DriverCapabilities} from '@/types/plugins';
 import {toErrorMessage} from '@/utils/errors';
+import {Select} from '@/components/ui/Select';
 import {useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo, useId} from 'react';
 import {useAutoRefresh} from '@/hooks/useAutoRefresh';
 import {hasPendingTableEdits, tableRefreshIdentity} from '@/utils/autoRefresh';
@@ -37,7 +38,12 @@ import {
 import {onActivationKey, isTypingTarget} from '@/utils/keyboardEvents';
 import {
     formatResultForExport,
+    hasUnloadedRows,
+    resolveExportScope,
+    type ExportScope,
     getLoadedRowsExportLimit,
+    getExportFileType,
+    type EditorExportFormat,
     type ResultExportFormat,
 } from '@/utils/resultExport';
 import {serializePkKey, buildPkMap} from '@/utils/dataGrid';
@@ -61,6 +67,7 @@ import {
     usesMultiDatabaseLayout,
     resolveHistoryDatabase,
     resolveFlatMultiDbTabDatabase,
+    resolveTabQuerySchema,
     selectFlatMultiDbTabDatabase,
     toFlatMultiDbTabTarget,
 } from '@/utils/database';
@@ -70,6 +77,8 @@ import {
     speaksGenericSql,
     supportsExplain,
 } from '@/utils/driverCapabilities';
+import {canShowPreviewAction, supportsDmlPreview} from '@/utils/dmlPreview';
+import type {DmlPreview} from '@/api/contract';
 import {useClickOutside} from '@/hooks/useClickOutside';
 import {DANGEROUS_QUERY_I18N} from '@/hooks/useDangerousQueryGuard';
 import {useProductionGuard} from '@/hooks/useProductionGuard';
@@ -86,6 +95,7 @@ import {AiDropdownButton} from '@/components/ui/AiDropdownButton';
 import {VisualExplainModal} from '@/components/modals/VisualExplainModal';
 import {
     Play,
+    Cloud,
     Plus,
     Minus,
     Download,
@@ -124,17 +134,20 @@ import {
     Copy,
     FileText,
     FileJson,
+    FileSpreadsheet,
     Maximize2,
     Minimize2,
     ExternalLink,
     CheckCircle2,
     WrapText,
+    Eye,
 } from 'lucide-react';
 import {invoke} from '@tauri-apps/api/core';
 import {TableToolbar} from '@/components/ui/TableToolbar';
 import {DataGrid, type DataGridCommandTarget} from '@/components/ui/DataGrid';
 import {MultiResultPanel} from '@/components/ui/MultiResultPanel';
 import {ErrorDisplay} from '@/components/ui/ErrorDisplay';
+import {buildFixQueryPrompt} from '@/utils/aiFixPrompt';
 import {PageIndicator} from '@/components/ui/PageIndicator';
 import {PageSizeSelector} from '@/components/ui/PageSizeSelector';
 import {LazyResultChart} from '@/components/ui/LazyResultChart';
@@ -147,6 +160,7 @@ import {NewRowModal} from '@/components/modals/NewRowModal';
 import {QuerySelectionModal} from '@/components/modals/QuerySelectionModal';
 import {ConfirmModal} from '@/components/modals/ConfirmModal';
 import {ExplainSelectionModal} from '@/components/modals/ExplainSelectionModal';
+import {DmlPreviewModal} from '@/components/modals/DmlPreviewModal';
 import {useTabSwitcher} from '@/hooks/useTabSwitcher';
 import {TabSwitcherModal} from '@/components/modals/TabSwitcherModal';
 import {QueryModal} from '@/components/modals/QueryModal';
@@ -205,6 +219,8 @@ import type {
     ResultsSessionSnapshot,
 } from '@/platform/secondaryWindowSessions';
 import {SqlEditorWrapper} from '@/components/ui/SqlEditorWrapper';
+import {PluginWorkspaceView} from '@/components/plugins/PluginWorkspaceView';
+import {inlineSchema, inlineTables} from '@/utils/aiInlineCompletion';
 import {NotebookView} from '@/components/notebook/NotebookView';
 import {UserManagementView} from '@/components/users/UserManagementView';
 import {useSqlAutocompleteRegistration} from '@/hooks/useSqlAutocompleteRegistration';
@@ -216,6 +232,7 @@ import {useToast} from '@/hooks/useToast';
 import {useDatabase} from '@/hooks/useDatabase';
 import {useDrivers} from '@/hooks/useDrivers';
 import {getConnectionAccent} from '@/utils/driverUI';
+import {resolveTabLayout} from '@/utils/tabLayout';
 import {useSavedQueries} from '@/hooks/useSavedQueries';
 import {useQueryHistory} from '@/hooks/useQueryHistory';
 import {useSettings} from '@/hooks/useSettings';
@@ -224,6 +241,16 @@ import {useConnectionLayoutContext} from '@/hooks/useConnectionLayoutContext';
 import {useKeybindings} from '@/hooks/useKeybindings';
 import {usePlatformCapabilities} from '@/hooks/usePlatformCapabilities';
 import {openSqlFile, saveSqlFile} from '@/utils/sqlFileTransfer';
+import {
+    charColumnToUtf16Column,
+    getLinkedFileConflict,
+    getLinkedFolderErrorKey,
+    readLinkedSqlFile,
+    savedLinkedFileTab,
+    writeLinkedSqlFile,
+    type LinkedFileConflictKind,
+} from '@/utils/linkedFolders';
+import {LinkedFileConflictModal} from '@/components/modals/LinkedFileConflictModal';
 import {useSecondaryWindows} from '@/hooks/useSecondaryWindows';
 import type {
     BatchStatementResult,
@@ -239,7 +266,7 @@ import {CommandPaletteScopeBridge} from '@/components/layout/CommandPaletteScope
 import type {CommandScope} from '@/types/commands';
 import {ROOT_COMMAND_SCOPE_ID} from '@/utils/commandScopeStore';
 import {createActiveEditorCommands} from '@/utils/editorCommands';
-import {buildForeignKeyFilterClause} from '@/utils/foreignKeys';
+import {buildForeignKeyFilterClause, getReferencedSchema} from '@/utils/foreignKeys';
 import {
     buildCellValueFilterClause,
     combineFilterClauses,
@@ -284,12 +311,15 @@ const LOADED_ROWS_EXPORT_MIME_TYPES: Record<ResultExportFormat, string> = {
     html: 'text/html',
 };
 
-const CHEVRON_SELECT_STYLE: React.CSSProperties = {
-    backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' viewBox='0 0 24 24' fill='none' stroke='%236b7280' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E")`,
-    backgroundRepeat: 'no-repeat',
-    backgroundPosition: 'right center',
+const COPY_FORMAT_OPTIONS: CopyFormat[] = ['csv', 'json', 'sql-insert', 'sql-update', 'markdown'];
+const COPY_FORMAT_LABELS: Record<CopyFormat, string> = {
+    csv: 'CSV',
+    json: 'JSON',
+    'sql-insert': 'SQL INSERT',
+    'sql-update': 'SQL UPDATE',
+    markdown: 'Markdown',
 };
-
+const CSV_DELIMITER_OPTIONS = [',', ';', '\t', '|'];
 // Execution units: one per `GO` batch on T-SQL, one per statement elsewhere.
 function splitBatchQueries(sql: string, dialect: DialectInput): string[] {
     return splitBatches(sql, dialect).map((statement) => statement.text);
@@ -334,6 +364,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         selectedDatabases,
         activeConnectionName,
         activeDatabaseName,
+        tables,
+        schemaDataMap,
+        databaseDataMap,
+        nestedDatabaseDataMap,
     } = useDatabase();
     const {allDrivers} = useDrivers();
     const {explorerConnectionId} = useConnectionLayoutContext();
@@ -360,6 +394,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         reopenClosedTab,
         canReopenClosedTab,
     } = useEditor();
+    const selectedRowIndices = useMemo(
+        () => new Set(activeTab?.selectedRows ?? []),
+        [activeTab?.selectedRows],
+    );
     const location = useLocation();
     const {matchesShortcut, isMac} = useKeybindings();
     const timingLabels = useTimingLabels();
@@ -369,6 +407,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
 
     const driverReadonly = isReadonly(activeCapabilities);
     const driverSupportsExplain = supportsExplain(activeCapabilities);
+    const driverSupportsDmlPreview = supportsDmlPreview(activeCapabilities);
     // The connection's resolved SQL syntax (`sql_dialect` preset plus any
     // declared `sql_syntax`), passed wherever a dialect is needed. Cached per
     // capabilities, so it is as stable as the dialect string it replaces.
@@ -399,11 +438,14 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         fileName: string;
         errorMessage?: string;
         warningMessage?: string;
+        /** Whether `cancel_export` can stop this export. */
+        cancellable: boolean;
     }>({
         isOpen: false,
         status: 'exporting',
         rowsProcessed: 0,
         fileName: '',
+        cancellable: false,
     });
 
     const [activeFkQuery, setActiveFkQuery] = useState<{
@@ -524,7 +566,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         parameters: string[];
         pendingPageNum: number;
         pendingTabId?: string;
-        mode: 'run' | 'save' | 'explain';
+        mode: 'run' | 'save' | 'explain' | 'preview';
         pendingMultiQueries?: string[];
     }>({
         isOpen: false,
@@ -536,6 +578,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
 
     const [showNewRowModal, setShowNewRowModal] = useState(false);
     const [exportMenuOpen, setExportMenuOpen] = useState(false);
+    const [exportScopeChoice, setExportScopeChoice] = useState<{
+        target: string;
+        scope: ExportScope;
+    } | null>(null);
     const [isSaveMenuOpen, setIsSaveMenuOpen] = useState(false);
     // Saved across restarts and shared by every editor pane (see utils/editorPanelHeight).
     const [storedEditorHeight, setEditorHeight] = useUiState<unknown>(
@@ -642,6 +688,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     useClickOutside(exportMenuRef, () => setExportMenuOpen(false), exportMenuOpen);
     useClickOutside(dbDropdownRef, () => setIsDbDropdownOpen(false), isDbDropdownOpen);
     const [isAiModalOpen, setIsAiModalOpen] = useState(false);
+    const [aiFixPrompt, setAiFixPrompt] = useState<string | null>(null);
     const [isAiExplainModalOpen, setIsAiExplainModalOpen] = useState(false);
     const [isVisualExplainOpen, setIsVisualExplainOpen] = useState(false);
     const [visualExplainQuery, setVisualExplainQuery] = useState<string | null>(null);
@@ -649,6 +696,15 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     const [explainSelectableQueries, setExplainSelectableQueries] = useState<
         {query: string; index: number}[]
     >([]);
+    const [isDmlPreviewOpen, setIsDmlPreviewOpen] = useState(false);
+    const [dmlPreview, setDmlPreview] = useState<DmlPreview | null>(null);
+    const [dmlPreviewError, setDmlPreviewError] = useState<string | null>(null);
+    const [dmlPreviewLoading, setDmlPreviewLoading] = useState(false);
+    // The tab the open preview belongs to, so "Run statement" runs there.
+    const [dmlPreviewTabId, setDmlPreviewTabId] = useState<string | undefined>();
+    // Bumped by every preview request and by closing the modal, so a late
+    // response from a superseded request is dropped.
+    const dmlPreviewGenerationRef = useRef(0);
     const [isCountLoading, setIsCountLoading] = useState(false);
     const [applyToAll, setApplyToAll] = useState(false);
     const [copyFormat, setCopyFormat] = useState<CopyFormat>(settings.copyFormat ?? 'csv');
@@ -661,6 +717,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     const isNotebookTab = activeTab?.type === 'notebook';
     // Users tabs render full-height like notebooks: no SQL toolbar, no results panel.
     const isUsersTab = activeTab?.type === 'users';
+    const isPluginWorkspaceTab = activeTab?.type === 'plugin-workspace';
     // Grid | Chart toggle for a query tab's single result (table tabs keep the grid).
     const resultChartEnabled =
         !!activeTab && !isTableTab && (activeTab.result?.columns.length ?? 0) > 0;
@@ -717,8 +774,53 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         [],
     );
 
+    const [linkedConflict, setLinkedConflict] = useState<{
+        tabId: string;
+        kind: LinkedFileConflictKind;
+    } | null>(null);
+    const [isResolvingLinkedConflict, setIsResolvingLinkedConflict] = useState(false);
+
+    // Linked files are written only while the disk copy still matches what the
+    // tab last read or wrote; otherwise the conflict dialog decides.
+    const saveLinkedSqlFile = useCallback(
+        async (tab: Tab, overwrite: boolean) => {
+            const link = tab.sourceFileLink;
+            if (!link) return;
+            const savedQuery = tab.query;
+            try {
+                const saved = await writeLinkedSqlFile(client, link, savedQuery, overwrite);
+                updateTab(tab.id, (currentTab) =>
+                    savedLinkedFileTab(
+                        currentTab.sourceFileLink ?? link,
+                        saved,
+                        savedQuery,
+                        currentTab.query,
+                    ),
+                );
+                setLinkedConflict(null);
+                showToast(t('editor.sqlFileSaved'), {kind: 'success'});
+            } catch (error) {
+                const kind = getLinkedFileConflict(error);
+                if (kind) {
+                    setLinkedConflict({tabId: tab.id, kind});
+                    return;
+                }
+                const key = getLinkedFolderErrorKey(error);
+                showAlert(`${t('editor.saveSqlFileError')}: ${key ? t(key) : String(error)}`, {
+                    title: t('common.error'),
+                    kind: 'error',
+                });
+            }
+        },
+        [client, showAlert, showToast, t, updateTab],
+    );
+
     const handleSaveSqlFile = useCallback(
         async (tab: Tab, saveAs = false) => {
+            if (tab.sourceFileLink && !saveAs) {
+                await saveLinkedSqlFile(tab, false);
+                return;
+            }
             try {
                 const savedQuery = tab.query;
                 const saved = await saveSqlFile(platform, client, {
@@ -736,9 +838,14 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 if (!saved) return;
                 if (saved.kind === 'path') {
                     updateTab(tab.id, (currentTab) =>
-                        savedSqlFileTab(saved.path, savedQuery, currentTab.query),
+                        // Save As detaches the tab from the linked folder.
+                        ({
+                            ...savedSqlFileTab(saved.path, savedQuery, currentTab.query),
+                            sourceFileLink: undefined,
+                        }),
                     );
                 }
+                setLinkedConflict(null);
                 showToast(t('editor.sqlFileSaved'), {kind: 'success'});
             } catch (error) {
                 showAlert(`${t('editor.saveSqlFileError')}: ${String(error)}`, {
@@ -747,7 +854,44 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 });
             }
         },
-        [client, platform, showAlert, showToast, t, updateTab],
+        [client, platform, saveLinkedSqlFile, showAlert, showToast, t, updateTab],
+    );
+
+    const linkedConflictTab = linkedConflict
+        ? tabs.find((tab) => tab.id === linkedConflict.tabId)
+        : undefined;
+
+    const resolveLinkedConflict = useCallback(
+        async (action: 'overwrite' | 'reload') => {
+            const tab = linkedConflictTab;
+            const link = tab?.sourceFileLink;
+            if (!tab || !link) return;
+            setIsResolvingLinkedConflict(true);
+            try {
+                if (action === 'overwrite') {
+                    await saveLinkedSqlFile(tab, true);
+                    return;
+                }
+                const file = await readLinkedSqlFile(client, link.folderId, link.relativePath);
+                updateTab(tab.id, {
+                    query: file.content,
+                    sourceFilePath: file.path,
+                    sourceFileContent: file.content,
+                    sourceFileDirty: false,
+                    sourceFileLink: {...link, version: file.version},
+                });
+                setLinkedConflict(null);
+            } catch (error) {
+                const key = getLinkedFolderErrorKey(error);
+                showAlert(`${t('editor.openSqlFileError')}: ${key ? t(key) : String(error)}`, {
+                    title: t('common.error'),
+                    kind: 'error',
+                });
+            } finally {
+                setIsResolvingLinkedConflict(false);
+            }
+        },
+        [client, linkedConflictTab, saveLinkedSqlFile, showAlert, t, updateTab],
     );
 
     const isEditorOpen = !isTableTab && (activeTab?.isEditorOpen ?? activeTab?.type !== 'table');
@@ -759,15 +903,30 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         [activeTab?.activeResultId, activeTab?.results],
     );
     const activeExportResult = activeResultEntry?.result ?? activeTab?.result;
-    // A header-only grid can still be saved as HTML. CSV, JSON and Markdown
-    // stay disabled then: with no loaded rows those actions re-run the query.
-    const hasLoadedExportRows = (activeExportResult?.rows.length ?? 0) > 0;
     const canExportActiveResult =
-        hasLoadedExportRows || (activeExportResult?.columns.length ?? 0) > 0;
+        (activeExportResult?.rows.length ?? 0) > 0 || (activeExportResult?.columns.length ?? 0) > 0;
+    // A result set split from a multi-set statement cannot be re-run on its own.
+    const canStreamActiveResult = !activeResultEntry?.fromResultSets;
+    const showExportScope =
+        !!activeExportResult && canStreamActiveResult && hasUnloadedRows(activeExportResult);
+    // The scope choice belongs to the tab and result it was made on. Anywhere
+    // else the export falls back to "All rows", so a "Current results" pick
+    // never silently truncates another result's export.
+    const exportScopeTarget = `${activeTab?.id ?? ''}:${activeResultEntry?.id ?? ''}`;
+    const exportScope: ExportScope =
+        exportScopeChoice?.target === exportScopeTarget ? exportScopeChoice.scope : 'all';
 
     const activeTabFlatDatabase = isMultiDb
         ? resolveFlatMultiDbTabDatabase(activeTab, selectedDatabases)
         : undefined;
+    // Where the active tab's SQL runs: the database the toolbar selector shows
+    // in the flat multi-db layout (#1674).
+    const activeTabQuerySchema = resolveTabQuerySchema(
+        activeTab,
+        isMultiDb,
+        selectedDatabases,
+        activeSchema,
+    );
 
     // Update window title when the active tab changes
     useEffect(() => {
@@ -856,7 +1015,11 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     // action, so it is hidden where the connection declares no SQL dialect.
     const stripCommentsKeysRef = useRef<Map<string, {set(value: boolean): void}>>(new Map());
     const supportsExplainRef = useRef(false);
+    const requestDmlPreviewRef = useRef<(sql: string, tabId?: string) => void>(null!);
+    const supportsDmlPreviewRef = useRef(false);
     const tabScrollRef = useRef<HTMLDivElement>(null);
+    // Tabs run along the top by default, or down the left side when set to vertical.
+    const verticalTabs = resolveTabLayout(settings.tabLayout) === 'vertical';
     const [canScrollLeft, setCanScrollLeft] = useState(false);
     const [canScrollRight, setCanScrollRight] = useState(false);
 
@@ -898,11 +1061,11 @@ export const Editor = ({commandScopeId}: EditorProps) => {
 
     // Tab reordering via native HTML5 drag-and-drop. `dropPos` is a gap index
     // into `tabs` (0 = before the first tab, tabs.length = after the last);
-    // `dropIndicatorLeft` is its pixel offset within the scroll container, used
+    // `dropIndicatorOffset` is its pixel offset within the scroll container, used
     // to render the insertion line.
     const [dragTabId, setDragTabId] = useState<string | null>(null);
     const [dropPos, setDropPos] = useState<number | null>(null);
-    const [dropIndicatorLeft, setDropIndicatorLeft] = useState<number | null>(null);
+    const [dropIndicatorOffset, setDropIndicatorOffset] = useState<number | null>(null);
     const autoScrollRafRef = useRef<number | null>(null);
     const autoScrollSpeedRef = useRef(0);
 
@@ -925,11 +1088,12 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 autoScrollRafRef.current = null;
                 return;
             }
-            el.scrollLeft += speed;
+            if (verticalTabs) el.scrollTop += speed;
+            else el.scrollLeft += speed;
             autoScrollRafRef.current = requestAnimationFrame(tick);
         };
         tick();
-    }, []);
+    }, [verticalTabs]);
 
     useEffect(() => stopTabAutoScroll, [stopTabAutoScroll]);
 
@@ -943,36 +1107,42 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     const handleTabDragEnd = useCallback(() => {
         setDragTabId(null);
         setDropPos(null);
-        setDropIndicatorLeft(null);
+        setDropIndicatorOffset(null);
         stopTabAutoScroll();
     }, [stopTabAutoScroll]);
 
-    // Pixel offset of the insertion line for a gap: the left edge of the tab after it,
-    // or the right edge of the last tab.
-    const tabGapLeft = useCallback((gap: number): number => {
-        const tabEls = Array.from(
-            tabScrollRef.current?.querySelectorAll<HTMLElement>('[data-tab-id]') ?? [],
-        );
-        const next = tabEls[gap];
-        if (next) return next.offsetLeft;
-        const last = tabEls.at(-1);
-        return last ? last.offsetLeft + last.offsetWidth : 0;
-    }, []);
+    // Pixel offset of the insertion line for a gap: the leading edge (left, or top for
+    // vertical tabs) of the tab after it, or the trailing edge of the last tab.
+    const tabGapOffset = useCallback(
+        (gap: number): number => {
+            const tabEls = Array.from(
+                tabScrollRef.current?.querySelectorAll<HTMLElement>('[data-tab-id]') ?? [],
+            );
+            const start = (el: HTMLElement) => (verticalTabs ? el.offsetTop : el.offsetLeft);
+            const next = tabEls[gap];
+            if (next) return start(next);
+            const last = tabEls.at(-1);
+            return last ? start(last) + (verticalTabs ? last.offsetHeight : last.offsetWidth) : 0;
+        },
+        [verticalTabs],
+    );
 
     const handleTabDragOver = useCallback(
         (index: number) => (e: React.DragEvent<HTMLDivElement>) => {
             if (!dragTabId) return;
             e.preventDefault();
             e.dataTransfer.dropEffect = 'move';
-            // Left half of the tab drops before it, right half drops after it. Pinned
+            // First half of the tab drops before it, second half drops after it. Pinned
             // tabs stay before unpinned ones, so the gap is kept in the dragged tab's group.
             const rect = e.currentTarget.getBoundingClientRect();
-            const after = e.clientX > rect.left + rect.width / 2;
+            const after = verticalTabs
+                ? e.clientY > rect.top + rect.height / 2
+                : e.clientX > rect.left + rect.width / 2;
             const gap = clampTabGap(tabs, dragTabId, after ? index + 1 : index);
             setDropPos(gap);
-            setDropIndicatorLeft(tabGapLeft(gap));
+            setDropIndicatorOffset(tabGapOffset(gap));
         },
-        [dragTabId, tabs, tabGapLeft],
+        [dragTabId, tabs, tabGapOffset, verticalTabs],
     );
 
     // Drive edge auto-scroll from the scroll container, and fall back to
@@ -984,10 +1154,15 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             if (!container) return;
             e.preventDefault();
             const containerRect = container.getBoundingClientRect();
-            const speed = computeAutoScrollSpeed(
-                {top: containerRect.left, bottom: containerRect.right},
-                e.clientX,
-            );
+            const speed = verticalTabs
+                ? computeAutoScrollSpeed(
+                      {top: containerRect.top, bottom: containerRect.bottom},
+                      e.clientY,
+                  )
+                : computeAutoScrollSpeed(
+                      {top: containerRect.left, bottom: containerRect.right},
+                      e.clientX,
+                  );
             autoScrollSpeedRef.current = speed;
             if (speed !== 0 && autoScrollRafRef.current === null) {
                 autoScrollRafRef.current = requestAnimationFrame(stepTabAutoScroll);
@@ -995,10 +1170,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             if (e.target === container) {
                 const gap = clampTabGap(tabs, dragTabId, tabs.length);
                 setDropPos(gap);
-                setDropIndicatorLeft(tabGapLeft(gap));
+                setDropIndicatorOffset(tabGapOffset(gap));
             }
         },
-        [dragTabId, tabs, stepTabAutoScroll, tabGapLeft],
+        [dragTabId, tabs, stepTabAutoScroll, tabGapOffset, verticalTabs],
     );
 
     const handleTabsDrop = useCallback(
@@ -1009,7 +1184,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             const insertAt = dropPos;
             setDragTabId(null);
             setDropPos(null);
-            setDropIndicatorLeft(null);
+            setDropIndicatorOffset(null);
             if (fromTabId === null || insertAt === null) return;
             reorderTab(fromTabId, insertAt);
         },
@@ -1319,7 +1494,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             // Skips tab state (which may not have re-rendered yet) when the page
             // size is changed and re-run in the same handler; 0 = no pagination.
             pageSizeOverride?: number,
-            refreshOptions: {background?: boolean; automatic?: boolean} = {},
+            // `fromEditor`: started from the main window's editor (Run, a gutter
+            // button), so it may ask for parameters there even while the tab's
+            // results are shown in a detached window.
+            refreshOptions: {background?: boolean; automatic?: boolean; fromEditor?: boolean} = {},
             intent: 'run' | 'page' = 'run',
         ) => {
             const backgroundRefresh = refreshOptions.background === true;
@@ -1328,7 +1506,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             if (!targetTabId) return;
 
             const originalTab = tabsRef.current.find((t) => t.id === targetTabId);
-            if (!originalTab) return;
+            if (!originalTab || originalTab.type === 'plugin-workspace') return;
             const targetConnectionId = originalTab.connectionId;
             const savedConnection = connections.find(
                 (connection) => connection.id === targetConnectionId,
@@ -1459,7 +1637,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                     if (missingParams.length > 0) {
                         // The params modal lives in the main window; don't pop it for a run
                         // triggered from a detached window (it would hijack the active tab).
-                        if (!isDetached) {
+                        if (!isDetached || refreshOptions.fromEditor) {
                             setQueryParamsModal({
                                 isOpen: true,
                                 sql: textToRun,
@@ -1526,7 +1704,12 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 const shouldRecordHistory =
                     targetTab?.type === 'console' || targetTab?.type === 'query_builder';
 
-                const schema = targetTab?.schema ?? activeSchema;
+                const schema = resolveTabQuerySchema(
+                    targetTab,
+                    isMultiDb,
+                    selectedDatabases,
+                    activeSchema,
+                );
                 // For history: store the tab's database (not the schema) so replay
                 // reopens the tab scoped to the right database. The schema is NOT the
                 // database — storing it as `database` made replay open the primary
@@ -1538,6 +1721,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                     {database: targetTab?.database, schema: targetTab?.schema},
                     isMultiDb,
                     activeDatabaseName,
+                    schema,
                 );
 
                 const start = performance.now();
@@ -1610,15 +1794,18 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                             end - start,
                             t('editor.multiResult.resultSetPrefix'),
                         );
-                        updateTab(targetTabId, {
-                            results: entries,
-                            activeResultId: entries[0].id,
-                            result: null,
-                            executionTime: end - start,
-                            isLoading: false,
-                            activeTable: null,
-                            pkColumns: null,
-                        });
+                        // A newer run on this tab owns the displayed result.
+                        if (queryGenerationRef.current[targetTabId] === generation) {
+                            updateTab(targetTabId, {
+                                results: entries,
+                                activeResultId: entries[0].id,
+                                result: null,
+                                executionTime: end - start,
+                                isLoading: false,
+                                activeTable: null,
+                                pkColumns: null,
+                            });
+                        }
                         if (shouldRecordHistory) {
                             addHistoryEntry(
                                 textToRun,
@@ -1671,8 +1858,14 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                         }
                     }
 
+                    // A newer runQuery may have started on this tab while this one was
+                    // in flight (e.g. cursor-driven Run on two different statements back
+                    // to back). Drop this now-stale response instead of clobbering the
+                    // newer one's displayed result/table, and keep pagination, count
+                    // and export on the statement that is shown.
+                    const isStaleRun = queryGenerationRef.current[targetTabId] !== generation;
                     const isSameQuery = lastRunQueryRef.current[targetTabId] === textToRun;
-                    lastRunQueryRef.current[targetTabId] = textToRun;
+                    if (!isStaleRun) lastRunQueryRef.current[targetTabId] = textToRun;
                     const resultWithCount =
                         res.pagination &&
                         res.pagination.total_rows === null &&
@@ -1686,12 +1879,6 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                   },
                               }
                             : res;
-
-                    // A newer runQuery may have started on this tab while this one was
-                    // in flight (e.g. cursor-driven Run on two different statements back
-                    // to back). Drop this now-stale response instead of clobbering the
-                    // newer one's displayed result/table.
-                    const isStaleRun = queryGenerationRef.current[targetTabId] !== generation;
 
                     if (!isStaleRun) {
                         updateTab(targetTabId, (tab) =>
@@ -1744,7 +1931,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 tableName,
                                 generation,
                                 targetTabId,
-                                targetTab?.schema ?? undefined,
+                                schema ?? undefined,
                                 targetTab?.database,
                             );
                         } else if (!tableName) {
@@ -1858,6 +2045,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             views,
             materializedViews,
             isMultiDb,
+            selectedDatabases,
             activeDatabaseName,
             addHistoryEntry,
             guardQueryExecution,
@@ -1889,7 +2077,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             if (!targetTabId) return;
 
             const targetTab = tabsRef.current.find((t) => t.id === targetTabId);
-            if (!targetTab) return;
+            if (!targetTab || targetTab.type === 'plugin-workspace') return;
             const connectionId = targetTab.connectionId;
             const savedConnection = connections.find(
                 (connection) => connection.id === connectionId,
@@ -1970,15 +2158,26 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             }
 
             const pageSize = resolveTabPageSize(targetTab.pageSize, settings.resultPageSize);
-            const schema = targetTab?.schema ?? activeSchema;
+            const schema = resolveTabQuerySchema(
+                targetTab,
+                isMultiDb,
+                selectedDatabases,
+                activeSchema,
+            );
             const historyDb = resolveHistoryDatabase(
                 {database: targetTab?.database, schema: targetTab?.schema},
                 isMultiDb,
                 activeDatabaseName,
+                schema,
             );
 
             // Entry ids are reused per tab, so drop offsets from the previous run.
             clearEntryScrollTops(targetTabId);
+            // Single runs still in flight must not publish over this batch, and a
+            // newer run on this tab must not be overwritten when the batch ends.
+            const generation = (queryGenerationRef.current[targetTabId] ?? 0) + 1;
+            queryGenerationRef.current[targetTabId] = generation;
+            const isCurrentRun = () => queryGenerationRef.current[targetTabId] === generation;
             const entries = createResultEntries(targetTabId, queries);
 
             setIsResultsCollapsed(false);
@@ -2069,11 +2268,13 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                             historyDb,
                         );
                     }
-                    patchResultEntry(targetTabId, entry.id, {
-                        error: item.error,
-                        executionTime: execTime,
-                        isLoading: false,
-                    });
+                    if (isCurrentRun()) {
+                        patchResultEntry(targetTabId, entry.id, {
+                            error: item.error,
+                            executionTime: execTime,
+                            isLoading: false,
+                        });
+                    }
                     return;
                 }
                 const res = item?.result ?? null;
@@ -2089,6 +2290,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                         historyDb,
                     );
                 }
+                if (!isCurrentRun()) return;
                 const snapshot = pageSize && isSnapshotResult(res) ? res : undefined;
                 patchResultEntry(targetTabId, entry.id, {
                     result: snapshot && pageSize ? snapshotPage(snapshot, 1, pageSize) : res,
@@ -2167,13 +2369,15 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                             historyDb,
                         );
                     }
-                    patchResultEntry(targetTabId, entry.id, {
-                        error: message,
-                        executionTime: fallbackElapsed,
-                        isLoading: false,
-                    });
+                    if (isCurrentRun()) {
+                        patchResultEntry(targetTabId, entry.id, {
+                            error: message,
+                            executionTime: fallbackElapsed,
+                            isLoading: false,
+                        });
+                    }
                 });
-                updateTab(targetTabId, {isLoading: false});
+                if (isCurrentRun()) updateTab(targetTabId, {isLoading: false});
                 return;
             } finally {
                 activeQueryRequestIdsRef.current.delete(queryRequestId);
@@ -2191,10 +2395,14 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             const firstResultEntry = batchResults.findIndex(
                 (item) => (item.result?.rows.length ?? 0) > 0,
             );
-            updateTab(targetTabId, {
-                isLoading: false,
-                ...(firstResultEntry >= 0 ? {activeResultId: entries[firstResultEntry].id} : {}),
-            });
+            if (isCurrentRun()) {
+                updateTab(targetTabId, {
+                    isLoading: false,
+                    ...(firstResultEntry >= 0
+                        ? {activeResultId: entries[firstResultEntry].id}
+                        : {}),
+                });
+            }
 
             const failed = batchResults.filter((r) => r?.error).length;
             const succeeded = batchResults.length - failed;
@@ -2235,6 +2443,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             activeSchema,
             t,
             isMultiDb,
+            selectedDatabases,
             activeDatabaseName,
             addHistoryEntry,
             guardQueryExecution,
@@ -2312,7 +2521,12 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             };
 
             const pageSize = resolveTabPageSize(currentTab?.pageSize, settings.resultPageSize);
-            const schema = currentTab?.schema ?? activeSchema;
+            const schema = resolveTabQuerySchema(
+                currentTab,
+                isMultiDb,
+                selectedDatabases,
+                activeSchema,
+            );
 
             scrollTopByEntryKeyRef.current.delete(`${targetTabId}:${entryId}`);
 
@@ -2407,6 +2621,8 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             updateTab,
             settings.resultPageSize,
             activeSchema,
+            isMultiDb,
+            selectedDatabases,
             pageServiceQuery,
         ],
     );
@@ -2485,7 +2701,9 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                           activeCapabilities ?? activeDriver ?? undefined,
                           {sortOverride: null, limitOverride: null},
                       )
-                    : tab.query;
+                    : // The editor buffer can hold several statements; count the one
+                      // whose result is shown.
+                      (lastRunQueryRef.current[tab.id] ?? tab.query);
             // setIsCountLoading drives the spinner in the main window only; skip it for
             // a count triggered from a detached window (its own window owns its spinner).
             const isDetached = detachedTabIdsRef.current.has(tab.id);
@@ -2496,13 +2714,26 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                     const total = await client.call('count_query', {
                         connectionId: tab.connectionId,
                         query: countTarget,
-                        schema: tab.schema ?? activeSchema ?? undefined,
+                        schema:
+                            resolveTabQuerySchema(
+                                tab,
+                                isMultiDb,
+                                selectedDatabases,
+                                activeSchema,
+                            ) ?? undefined,
                         database: tab.database,
                         // Inside a transaction, count what the tab sees, uncommitted rows included.
                         sessionId: transactionTabIdsRef.current.has(tab.id) ? tab.id : undefined,
                     });
                     const latest = tabsRef.current.find((t) => t.id === tab.id) ?? tab;
                     if (!latest.result?.pagination) return;
+                    // Another statement may be shown by now; its total is not this one.
+                    if (
+                        tab.type !== 'table' &&
+                        (lastRunQueryRef.current[tab.id] ?? latest.query) !== countTarget
+                    ) {
+                        return;
+                    }
                     updateTab(tab.id, {
                         result: {
                             ...latest.result,
@@ -2520,6 +2751,8 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             activeTab,
             activeConnectionId,
             activeSchema,
+            isMultiDb,
+            selectedDatabases,
             activeDriver,
             activeCapabilities,
             updateTab,
@@ -2707,7 +2940,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 fetchAllRows(
                     query,
                     tab.result,
-                    tab.schema ?? activeSchema,
+                    resolveTabQuerySchema(tab, isMultiDb, selectedDatabases, activeSchema),
                     tab.activeTable,
                     tab.id,
                     tab.database,
@@ -2737,6 +2970,8 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             csvIncludeHeaders,
             fetchAllRows,
             getAutoRefreshSchedule,
+            isMultiDb,
+            selectedDatabases,
         ],
     );
 
@@ -2750,14 +2985,14 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             return fetchAllRows(
                 entry.query,
                 entry.result,
-                tab.schema ?? activeSchema,
+                resolveTabQuerySchema(tab, isMultiDb, selectedDatabases, activeSchema),
                 entry.activeTable,
                 tab.id,
                 tab.database,
                 entry.pkColumns,
             );
         },
-        [activeSchema, fetchAllRows],
+        [activeSchema, fetchAllRows, isMultiDb, selectedDatabases],
     );
 
     const copyAllRows = useCallback(
@@ -2984,8 +3219,29 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             ? `${runButtonBase} · ${t('editor.runAll')} (${isMac ? 'Cmd+Shift+Enter' : 'Ctrl+Shift+Enter'})`
             : runButtonBase;
 
+    // A run started in the main window's editor: page 1, and allowed to ask for
+    // parameters even while the tab's results are detached.
+    const runFromEditor = useCallback(
+        (sql: string, tabId?: string) =>
+            runQuery(
+                sql,
+                1,
+                tabId,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                {
+                    fromEditor: true,
+                },
+            ),
+        [runQuery],
+    );
+
     const handleRunAll = useCallback(() => {
-        if (!activeTab) return;
+        if (!activeTab || activeTab.type === 'plugin-workspace') return;
         // Prefer the live editor content — activeTab.query lags behind by the
         // onChange debounce.
         const editor = editorsRef.current[activeTab.id];
@@ -2997,7 +3253,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     }, [activeTab, activeDialect, runQuery, runMultipleQueries]);
 
     const handleRunButton = useCallback(() => {
-        if (!activeTab) return;
+        if (!activeTab || activeTab.type === 'plugin-workspace') return;
 
         // Table Tab: run query with filter/sort/limit from activeTab
         if (activeTab.type === 'table') {
@@ -3052,18 +3308,18 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 if (selectedQueries.length > 1) {
                     runMultipleQueries(selectedQueries);
                 } else {
-                    runQuery(selectedQueries[0] || selectedText!, 1);
+                    runFromEditor(selectedQueries[0] || selectedText!);
                 }
                 return;
             }
             case 'whole':
-                runQuery(queries[0] || fullText, 1);
+                runFromEditor(queries[0] || fullText);
                 return;
             case 'statement': {
                 const statement = getStatementAtCursor(editor, activeDialect);
                 // Only undefined without a model/position; the first statement is
                 // what the cursor resolution would have picked then.
-                runQuery(statement?.text ?? queries[0], 1);
+                runFromEditor(statement?.text ?? queries[0]);
                 return;
             }
             case 'pick':
@@ -3071,7 +3327,14 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 setIsQuerySelectionModalOpen(true);
                 return;
         }
-    }, [activeTab, activeDialect, runQuery, runMultipleQueries, settings.runStatementUnderCursor]);
+    }, [
+        activeTab,
+        activeDialect,
+        runQuery,
+        runFromEditor,
+        runMultipleQueries,
+        settings.runStatementUnderCursor,
+    ]);
 
     const getEditorCommands = useCallback<NonNullable<CommandScope['getEditorCommands']>>(() => {
         if (!activeTab) return null;
@@ -3099,7 +3362,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 runAll: handleRunAll,
                 saveSqlFile: () => handleSaveSqlFile(activeTab),
                 closeTab: () => handleCloseTab(activeTab.id),
-                aiGenerate: () => setIsAiModalOpen(true),
+                aiGenerate: () => {
+                    setAiFixPrompt(null);
+                    setIsAiModalOpen(true);
+                },
                 aiExplain: () => setIsAiExplainModalOpen(true),
             },
         });
@@ -3238,6 +3504,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         for (const key of stripCommentsKeysRef.current.values()) key.set(canStrip);
     }, [activeDialect]);
     supportsExplainRef.current = driverSupportsExplain;
+    supportsDmlPreviewRef.current = driverSupportsDmlPreview;
 
     // Global Ctrl/Command+F5 shortcut for Run (+Shift for Run All)
     useEffect(() => {
@@ -3435,7 +3702,12 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 throw new Error('No active connection');
             }
             const connectionId = currentTab.connectionId;
-            const schema = currentTab.schema ?? activeSchema;
+            const schema = resolveTabQuerySchema(
+                currentTab,
+                isMultiDb,
+                selectedDatabases,
+                activeSchema,
+            );
             const table = currentTab.activeTable;
             return getAutoRefreshSchedule(currentTab.id).run(async () => {
                 const targetTab = tabsRef.current.find((tab) => tab.id === currentTab.id);
@@ -3445,7 +3717,8 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                     activeConnectionIdRef.current !== connectionId ||
                     targetTab.connectionId !== connectionId ||
                     targetTab.activeTable !== table ||
-                    (targetTab.schema ?? activeSchema) !== schema
+                    resolveTabQuerySchema(targetTab, isMultiDb, selectedDatabases, activeSchema) !==
+                        schema
                 ) {
                     throw new Error('The table changed before the values query could run');
                 }
@@ -3453,7 +3726,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 return task(currentTab, schema);
             });
         },
-        [activeSchema, getAutoRefreshSchedule],
+        [activeSchema, getAutoRefreshSchedule, isMultiDb, selectedDatabases],
     );
 
     // Runs a read-only query on the tab's own session so it sees the same rows
@@ -3525,7 +3798,16 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 sourceType,
             );
 
-            const targetSchema = activeCapabilities?.schemas ? currentTab.schema : undefined;
+            // In the flat multi-database layout (MySQL) the source tab's
+            // database is its schema: keep it, or the new tab would fall back
+            // to the first selected database (#1674).
+            const sourceSchema = isMultiDb
+                ? resolveTabQuerySchema(currentTab, isMultiDb, selectedDatabases, activeSchema)
+                : currentTab.schema;
+            const targetSchema =
+                activeCapabilities?.schemas || isMultiDb
+                    ? getReferencedSchema(fk, sourceSchema)
+                    : undefined;
 
             const newTabId = addTab({
                 type: 'table',
@@ -3558,7 +3840,17 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 runQuery(undefined, 1, newTabId, undefined, filterClause, '', undefined);
             }, 0);
         },
-        [activeConnectionId, activeDriver, activeCapabilities, addTab, updateTab, runQuery],
+        [
+            activeConnectionId,
+            activeDriver,
+            activeCapabilities,
+            isMultiDb,
+            selectedDatabases,
+            activeSchema,
+            addTab,
+            updateTab,
+            runQuery,
+        ],
     );
 
     // Filtering by a value from the grid (e.g. a top value in the column
@@ -4249,7 +4541,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             // Fetch table columns. Use the tab's own schema (not the connection-level
             // activeSchema) so a nested multi-db tab on a non-default schema fetches
             // columns from the right one.
-            const tabSchema = activeTab?.schema ?? activeSchema;
+            const tabSchema = activeTabQuerySchema;
             const columns = await client.call('get_columns', {
                 connectionId: activeConnectionId,
                 tableName: activeTab.activeTable,
@@ -4368,7 +4660,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         updateTab,
         t,
         settings.resultPageSize,
-        activeSchema,
+        activeTabQuerySchema,
         showAlert,
     ]);
 
@@ -4432,7 +4724,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 // Fetch columns for validation. Use the tab's own schema (not the
                 // connection-level activeSchema) so a nested multi-db tab on a
                 // non-default schema validates against the right columns.
-                const tabSchema = activeTab?.schema ?? activeSchema;
+                const tabSchema = activeTabQuerySchema;
                 const columns = await client.call('get_columns', {
                     connectionId: activeConnectionId,
                     tableName: activeTable,
@@ -4499,7 +4791,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
 
             const dataChangeScope = getTableDataChangeScope(
                 activeCapabilities,
-                activeTab?.schema,
+                isMultiDb ? activeTabQuerySchema : activeTab?.schema,
                 activeSchema,
                 activeTab?.database,
             );
@@ -4700,6 +4992,8 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         t,
         applyToAll,
         activeSchema,
+        activeTabQuerySchema,
+        isMultiDb,
         activeCapabilities,
         showAlert,
         rowIdentity,
@@ -4734,6 +5028,99 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         handleSubmitChanges,
     ]);
 
+    const previewDmlChanges = useCallback(
+        async (sql: string, tabId?: string) => {
+            const targetTabId = tabId ?? activeTabIdRef.current;
+            const targetTab = tabsRef.current.find((tab) => tab.id === targetTabId);
+            const connectionId = targetTab?.connectionId ?? activeConnectionId;
+            if (!connectionId || !sql.trim()) return;
+            const schema =
+                resolveTabQuerySchema(targetTab, isMultiDb, selectedDatabases, activeSchema) ??
+                undefined;
+            const database = targetTab?.database;
+            const generation = ++dmlPreviewGenerationRef.current;
+            setDmlPreview(null);
+            setDmlPreviewError(null);
+            setDmlPreviewTabId(targetTab?.id);
+            setDmlPreviewLoading(true);
+            setIsDmlPreviewOpen(true);
+            try {
+                const preview = await client.call('preview_dml_changes', {
+                    connectionId,
+                    sql,
+                    schema,
+                    database,
+                    limit: 100,
+                });
+                if (generation !== dmlPreviewGenerationRef.current) return;
+                setDmlPreview(preview);
+            } catch (error) {
+                if (generation !== dmlPreviewGenerationRef.current) return;
+                setDmlPreviewError(toErrorMessage(error));
+            }
+            setDmlPreviewLoading(false);
+        },
+        [activeConnectionId, activeSchema, client, isMultiDb, selectedDatabases],
+    );
+
+    const requestDmlPreview = useCallback(
+        (rawSql: string, tabId?: string) => {
+            let sql = rawSql.trim();
+            if (!sql) return;
+            if (!canShowPreviewAction(activeCapabilities, sql)) {
+                showAlert(t('editor.dmlPreview.notAvailable'), {kind: 'warning'});
+                return;
+            }
+            const params = extractQueryParams(sql, activeDialect);
+            const targetTabId = tabId ?? activeTabIdRef.current;
+            if (params.length > 0 && targetTabId) {
+                const targetTab = tabsRef.current.find((tab) => tab.id === targetTabId);
+                const storedParams = targetTab?.queryParams || {};
+                const missingParams = params.filter(
+                    (param) =>
+                        storedParams[param] === undefined || storedParams[param].trim() === '',
+                );
+                if (missingParams.length > 0) {
+                    setQueryParamsModal({
+                        isOpen: true,
+                        sql,
+                        parameters: params,
+                        pendingPageNum: 1,
+                        pendingTabId: targetTabId,
+                        mode: 'preview',
+                    });
+                    return;
+                }
+                sql = interpolateQueryParams(sql, storedParams, activeDialect);
+            }
+            void previewDmlChanges(sql, tabId);
+        },
+        [activeCapabilities, activeDialect, previewDmlChanges, showAlert, t],
+    );
+    requestDmlPreviewRef.current = requestDmlPreview;
+
+    const handleDmlPreviewAction = useCallback(() => {
+        if (!activeTab || !activeConnectionId) return;
+        const editor = editorsRef.current[activeTab.id];
+        if (editor) {
+            const selection = editor.getSelection();
+            if (selection && !selection.isEmpty()) {
+                const selectedText = (editor.getModel()?.getValueInRange(selection) ?? '').trim();
+                if (selectedText) {
+                    requestDmlPreview(selectedText, activeTab.id);
+                    return;
+                }
+            }
+            const statement = getStatementAtCursor(editor, activeDialect);
+            if (statement?.text.trim()) {
+                requestDmlPreview(statement.text, activeTab.id);
+                return;
+            }
+        }
+        const text = (activeTab.query ?? '').trim();
+        if (text) requestDmlPreview(text, activeTab.id);
+    }, [activeTab, activeConnectionId, activeDialect, requestDmlPreview]);
+
     const handleParamsSubmit = useCallback(
         (values: Record<string, string>) => {
             const {pendingTabId, mode, sql, pendingPageNum, pendingMultiQueries} = queryParamsModal;
@@ -4758,9 +5145,21 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             } else if (mode === 'explain') {
                 setVisualExplainQuery(interpolateQueryParams(sql, newParams, activeDialect));
                 setIsVisualExplainOpen(true);
+            } else if (mode === 'preview') {
+                void previewDmlChanges(
+                    interpolateQueryParams(sql, newParams, activeDialect),
+                    pendingTabId,
+                );
             }
         },
-        [activeDialect, queryParamsModal, updateTab, runQuery, runMultipleQueries],
+        [
+            activeDialect,
+            queryParamsModal,
+            updateTab,
+            runQuery,
+            runMultipleQueries,
+            previewDmlChanges,
+        ],
     );
 
     const handleEditParams = useCallback(() => {
@@ -4892,13 +5291,49 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         });
     }, [activeTab, updateActiveTab, applyToAll, rowIdentity]);
 
+    const applyPendingLocation = useCallback(
+        (
+            editor: Parameters<OnMount>[0],
+            tabId: string,
+            location: {lineNumber: number; columnNumber: number},
+        ) => {
+            const model = editor.getModel();
+            if (!model) return;
+            const {lineNumber, columnNumber} = location;
+            if (lineNumber >= 1 && lineNumber <= model.getLineCount()) {
+                const utf16Column = charColumnToUtf16Column(
+                    model.getLineContent(lineNumber),
+                    columnNumber,
+                );
+                const column = Math.max(
+                    1,
+                    Math.min(utf16Column, model.getLineMaxColumn(lineNumber)),
+                );
+                editor.setPosition({lineNumber, column});
+                editor.revealPositionInCenter({lineNumber, column});
+                editor.focus();
+            }
+            updateTab(tabId, {pendingLocation: undefined});
+        },
+        [updateTab],
+    );
+
+    useEffect(() => {
+        if (!activeTab?.pendingLocation) return;
+        const editor = editorsRef.current[activeTab.id];
+        if (!editor) return;
+        applyPendingLocation(editor, activeTab.id, activeTab.pendingLocation);
+    }, [activeTab?.id, activeTab?.pendingLocation, applyPendingLocation]);
+
     const handleEditorMount = (editor: Parameters<OnMount>[0], monaco: Monaco, tabId: string) => {
         editorsRef.current[tabId] = editor;
         setMonacoInstance(monaco);
         // Focus the editor when a console tab is opened (Ctrl+T / new console).
         // Background tabs mount too, and must not steal focus from the active one.
         const mountedTab = tabsRef.current.find((t) => t.id === tabId);
-        if (mountedTab?.type === 'console' && tabId === activeTabIdRef.current) {
+        if (mountedTab?.pendingLocation) {
+            applyPendingLocation(editor, tabId, mountedTab.pendingLocation);
+        } else if (mountedTab?.type === 'console' && tabId === activeTabIdRef.current) {
             editor.focus();
         }
         editor.addAction({
@@ -4947,6 +5382,42 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 }
             },
         });
+        editor.addAction({
+            id: 'preview-dml-changes',
+            label: t('editor.dmlPreview.action'),
+            contextMenuGroupId: 'navigation',
+            contextMenuOrder: 1.55,
+            run: (ed) => {
+                if (!supportsDmlPreviewRef.current) {
+                    showAlert(t('editor.dmlPreview.notAvailable'), {kind: 'warning'});
+                    return;
+                }
+                const selection = ed.getSelection();
+                const selectedText =
+                    selection && !selection.isEmpty()
+                        ? ed.getModel()?.getValueInRange(selection)
+                        : undefined;
+                const text = (selectedText || '').trim();
+                if (text) {
+                    requestDmlPreviewRef.current(text, tabId);
+                    return;
+                }
+                const model = ed.getModel();
+                const position = ed.getPosition();
+                if (model && position) {
+                    const statement = findStatementAtOffset(
+                        splitBatches(model.getValue(), activeDialectRef.current),
+                        model.getOffsetAt(position),
+                    );
+                    if (statement?.text.trim()) {
+                        requestDmlPreviewRef.current(statement.text, tabId);
+                        return;
+                    }
+                }
+                const fallback = (ed.getValue() || '').trim();
+                if (fallback) requestDmlPreviewRef.current(fallback, tabId);
+            },
+        });
         stripCommentsKeysRef.current.set(
             tabId,
             editor.createContextKey(
@@ -4985,16 +5456,61 @@ export const Editor = ({commandScopeId}: EditorProps) => {
 
     useSqlAutocompleteRegistration(activeConnectionId, {
         monaco: monacoInstance,
-        schema: activeTab?.schema ?? activeSchema,
+        schema: activeTabQuerySchema,
+        database: activeTab?.database,
+        enabled: !isNotebookTab && !isUsersTab && !isPluginWorkspaceTab,
+    });
+
+    const sqlDiagnostics = useSqlDiagnosticsOptions(activeConnectionId, {
+        schema: activeTabQuerySchema,
         database: activeTab?.database,
         enabled: !isNotebookTab && !isUsersTab,
     });
 
-    const sqlDiagnostics = useSqlDiagnosticsOptions(activeConnectionId, {
-        schema: activeTab?.schema ?? activeSchema,
-        database: activeTab?.database,
-        enabled: !isNotebookTab && !isUsersTab,
-    });
+    const inlineCompletion = useMemo(() => {
+        if (
+            !settings.aiEnabled ||
+            !settings.aiInlineCompletionEnabled ||
+            !activeConnectionId ||
+            !activeTab
+        )
+            return undefined;
+        const schema = activeTabQuerySchema;
+        const database = activeTab.database ?? activeDatabaseName;
+        // Only use already-loaded metadata for this tab's exact namespace.
+        const cached = inlineTables(
+            {
+                tables,
+                schemaDataMap,
+                databaseDataMap,
+                nestedDatabaseDataMap,
+                activeCapabilities,
+                activeSchema,
+                activeDatabaseName,
+            },
+            schema,
+            database,
+        );
+        return {
+            key: JSON.stringify([activeConnectionId, activeTab.id, database, schema]),
+            schema: inlineSchema(cached),
+            dialect: activeDialect.dialect ?? 'generic',
+        };
+    }, [
+        settings.aiEnabled,
+        settings.aiInlineCompletionEnabled,
+        activeConnectionId,
+        activeTab,
+        activeTabQuerySchema,
+        activeSchema,
+        activeDatabaseName,
+        activeCapabilities,
+        activeDialect.dialect,
+        nestedDatabaseDataMap,
+        schemaDataMap,
+        databaseDataMap,
+        tables,
+    ]);
 
     // E2E: expose a submit-changes hook for tauri-wd tests. The WDIO
     // element.click() on the Submit button doesn't reliably trigger React's
@@ -5157,6 +5673,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 fileName,
                 errorMessage: undefined,
                 warningMessage,
+                cancellable: true,
             });
             setExportMenuOpen(false);
 
@@ -5189,13 +5706,72 @@ export const Editor = ({commandScopeId}: EditorProps) => {
         }
     };
 
-    // HTML only exports the loaded grid (handleExportHtml), never the streaming exporter.
-    const handleExportCommon = async (format: Exclude<ResultExportFormat, 'html'>) => {
-        if (!activeTab || !activeConnectionId) return;
+    // Excel is binary, so the loaded rows go to the backend, which writes them
+    // with the same cell rules as the streaming export.
+    const handleExportLoadedRowsXlsx = async (result: QueryResult) => {
+        if (!activeTab) return;
 
-        if (format === 'ndjson') {
-            if (!activeExportResult) return;
-            await handleExportLoadedRows(activeExportResult, 'ndjson');
+        const {extension, filterName} = getExportFileType('xlsx');
+        try {
+            const warningMessage = getLoadedRowsWarning(result);
+            const fileName = buildExportFileName({
+                tableName: activeTab.type === 'table' ? activeTab.activeTable : null,
+                extension,
+            });
+            const usesNativeSaveTarget =
+                platform.negotiation.environment === 'tauri' &&
+                platform.supports('chooseSaveTarget');
+            const target = usesNativeSaveTarget
+                ? await platform.chooseSaveTarget({
+                      suggestedName: fileName,
+                      filters: [{name: filterName, extensions: [extension]}],
+                  })
+                : null;
+            if (usesNativeSaveTarget && !target) return;
+
+            // The backend writes the loaded rows in one blocking task that
+            // `cancel_export` cannot stop, so the dialog offers no Cancel.
+            setExportState({
+                isOpen: true,
+                status: 'exporting',
+                rowsProcessed: result.rows.length,
+                fileName,
+                errorMessage: undefined,
+                warningMessage,
+                cancellable: false,
+            });
+            setExportMenuOpen(false);
+
+            const generated = await client.call('export_rows_to_xlsx', {
+                columns: result.columns,
+                rows: result.rows,
+                ...(target ? {filePath: target.reference} : {}),
+            });
+            await downloadGeneratedFile(client, platform, generated);
+
+            setExportState((prev) => ({
+                ...prev,
+                status: 'completed',
+            }));
+        } catch (e) {
+            setExportState((prev) => ({
+                ...prev,
+                status: 'error',
+                errorMessage: String(e),
+            }));
+        }
+    };
+
+    const handleExportCommon = async (format: EditorExportFormat) => {
+        if (!activeTab || !activeConnectionId || !activeExportResult) return;
+
+        const scope = resolveExportScope(activeExportResult, exportScope, canStreamActiveResult);
+        if (scope === 'loaded') {
+            if (format === 'xlsx') {
+                await handleExportLoadedRowsXlsx(activeExportResult);
+            } else {
+                await handleExportLoadedRows(activeExportResult, format);
+            }
             return;
         }
 
@@ -5207,22 +5783,17 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             return;
         }
 
-        const extension = format === 'markdown' ? 'md' : format;
-        const multiResult = activeResultEntry?.result;
-        if (multiResult?.rows.length) {
-            await handleExportLoadedRows(multiResult, format);
-            return;
-        }
-
+        const {extension, filterName} = getExportFileType(format);
         const effectiveSchema = activeCapabilities?.schemas === true ? activeTab.schema : undefined;
         const tabForQuery = {...activeTab, schema: effectiveSchema};
-        const query =
-            activeTab.type === 'table' && activeTab.activeTable
-                ? reconstructTableQuery(
-                      tabForQuery,
-                      activeCapabilities ?? activeDriver ?? undefined,
-                  )
-                : activeTab.query;
+        // On a multi-result tab, re-run only the active statement.
+        const query = activeResultEntry
+            ? activeResultEntry.query
+            : activeTab.type === 'table' && activeTab.activeTable
+              ? reconstructTableQuery(tabForQuery, activeCapabilities ?? activeDriver ?? undefined)
+              : // The editor buffer can hold several statements; export the one
+                // whose result is shown.
+                (lastRunQueryRef.current[activeTab.id] ?? activeTab.query);
 
         if (!query || !query.trim()) return;
 
@@ -5232,7 +5803,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 extension,
             });
             const filter = {
-                name: format === 'markdown' ? 'Markdown' : format.toUpperCase(),
+                name: filterName,
                 extensions: [extension],
             };
             const usesNativeSaveTarget =
@@ -5253,6 +5824,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 fileName,
                 errorMessage: undefined,
                 warningMessage: undefined,
+                cancellable: true,
             });
             setExportMenuOpen(false);
 
@@ -5264,7 +5836,9 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             // schema-based multi-db tab (Postgres) carries its own `database`
             // field instead, since `schema` there is a real Postgres schema, not
             // the database name.
-            const targetDatabase = activeTab?.schema ?? activeSchema ?? undefined;
+            const targetDatabase =
+                resolveTabQuerySchema(activeTab, isMultiDb, selectedDatabases, activeSchema) ??
+                undefined;
             const databaseParam = activeTab?.database
                 ? {database: activeTab.database}
                 : isMultiDatabaseCapable(activeCapabilities) && targetDatabase
@@ -5306,12 +5880,8 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     const handleExportJSON = () => handleExportCommon('json');
     const handleExportNDJSON = () => handleExportCommon('ndjson');
     const handleExportMarkdown = () => handleExportCommon('markdown');
-
-    // Writes the grid already on screen. Never calls the streaming exporter.
-    const handleExportHtml = async () => {
-        if (!activeConnectionId || !activeExportResult) return;
-        await handleExportLoadedRows(activeExportResult, 'html');
-    };
+    const handleExportHtml = () => handleExportCommon('html');
+    const handleExportXlsx = () => handleExportCommon('xlsx');
 
     const handleRunDropdownToggle = useCallback(() => {
         if (!isRunDropdownOpen) {
@@ -5397,42 +5967,61 @@ export const Editor = ({commandScopeId}: EditorProps) => {
     const tabTint = (percent: number) => tint(tabAccentColor, percent);
 
     return (
-        <div ref={editorRootRef} className="flex flex-col h-full bg-base">
+        <div
+            ref={editorRootRef}
+            className={clsx('relative flex flex-col h-full bg-base', verticalTabs && 'pl-56')}
+        >
             {commandPaletteScopeBridge}
             {/* Tab Bar — tinted with the active connection's accent color */}
             <div
-                className="flex items-center bg-elevated border-b border-default h-9 shrink-0"
+                className={clsx(
+                    'flex bg-elevated shrink-0',
+                    verticalTabs
+                        ? 'absolute left-0 top-0 bottom-0 z-20 w-56 flex-col border-r border-default'
+                        : 'items-center border-b border-default h-9',
+                )}
                 style={
                     tabBarAccent
                         ? {
-                              // Vertical accent wash (stronger at top) + accent-tinted bottom
+                              // Vertical accent wash (stronger at top) + accent-tinted edge
                               // border so the bar reads as part of the active connection.
                               backgroundImage: `linear-gradient(${tabBarAccent}30, ${tabBarAccent}20)`,
-                              borderBottomColor: `${tabBarAccent}50`,
+                              ...(verticalTabs
+                                  ? {borderRightColor: `${tabBarAccent}50`}
+                                  : {borderBottomColor: `${tabBarAccent}50`}),
                           }
                         : undefined
                 }
             >
-                <button
-                    onClick={() => scrollTabs('left')}
-                    disabled={!canScrollLeft}
-                    className="flex items-center justify-center w-7 h-full text-muted border-r border-default shrink-0 transition-colors disabled:opacity-30 disabled:cursor-not-allowed hover:enabled:text-primary hover:enabled:bg-surface-secondary"
-                >
-                    <ChevronLeft size={14} />
-                </button>
-                <button
-                    onClick={() => scrollTabs('right')}
-                    disabled={!canScrollRight}
-                    className="flex items-center justify-center w-7 h-full text-muted border-r border-default shrink-0 transition-colors disabled:opacity-30 disabled:cursor-not-allowed hover:enabled:text-primary hover:enabled:bg-surface-secondary"
-                >
-                    <ChevronRight size={14} />
-                </button>
+                {!verticalTabs && (
+                    <>
+                        <button
+                            onClick={() => scrollTabs('left')}
+                            disabled={!canScrollLeft}
+                            className="flex items-center justify-center w-7 h-full text-muted border-r border-default shrink-0 transition-colors disabled:opacity-30 disabled:cursor-not-allowed hover:enabled:text-primary hover:enabled:bg-surface-secondary"
+                        >
+                            <ChevronLeft size={14} />
+                        </button>
+                        <button
+                            onClick={() => scrollTabs('right')}
+                            disabled={!canScrollRight}
+                            className="flex items-center justify-center w-7 h-full text-muted border-r border-default shrink-0 transition-colors disabled:opacity-30 disabled:cursor-not-allowed hover:enabled:text-primary hover:enabled:bg-surface-secondary"
+                        >
+                            <ChevronRight size={14} />
+                        </button>
+                    </>
+                )}
                 <div
                     ref={tabScrollRef}
                     onScroll={updateScrollArrows}
                     onDragOver={handleTabsContainerDragOver}
                     onDrop={handleTabsDrop}
-                    className="flex flex-1 overflow-x-auto no-scrollbar h-full relative"
+                    className={clsx(
+                        'flex flex-1 no-scrollbar relative',
+                        verticalTabs
+                            ? 'flex-col overflow-y-auto min-h-0'
+                            : 'overflow-x-auto h-full',
+                    )}
                 >
                     {/* Always mounted, so a screen reader announces when the active tab opens a transaction. */}
                     <span role="status" className="sr-only">
@@ -5474,7 +6063,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 }
                             }}
                             className={clsx(
-                                'flex items-center gap-2 px-3 h-full border-r border-default cursor-pointer min-w-[140px] max-w-[220px] text-xs transition-all duration-150 group relative select-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus',
+                                'flex items-center gap-2 px-3 cursor-pointer text-xs transition-all duration-150 group relative select-none focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus',
+                                verticalTabs
+                                    ? 'h-8 w-full shrink-0 border-b border-default'
+                                    : 'h-full border-r border-default min-w-[140px] max-w-[220px]',
                                 activeTabId === tab.id
                                     ? 'bg-base text-primary font-medium'
                                     : 'text-muted hover:bg-[var(--tab-hover)] hover:text-secondary',
@@ -5495,7 +6087,11 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                         >
                             {activeTabId === tab.id && (
                                 <div
-                                    className="absolute top-0 left-0 right-0 h-[2px] rounded-b-sm"
+                                    className={
+                                        verticalTabs
+                                            ? 'absolute top-0 bottom-0 left-0 w-[2px] rounded-r-sm'
+                                            : 'absolute top-0 left-0 right-0 h-[2px] rounded-b-sm'
+                                    }
                                     style={{
                                         backgroundColor: `${tabTint(80)}`,
                                         boxShadow: `0 0 5px ${tabTint(35)}`,
@@ -5524,6 +6120,8 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 <Network size={12} className="text-accent-secondary shrink-0" />
                             ) : tab.type === 'notebook' ? (
                                 <BookOpen size={12} className="text-accent-warning shrink-0" />
+                            ) : tab.type === 'plugin-workspace' ? (
+                                <Cloud size={12} className="text-accent shrink-0" />
                             ) : tab.type === 'users' ? (
                                 <UsersRound size={12} className="text-accent-success shrink-0" />
                             ) : (
@@ -5635,64 +6233,82 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                             )}
                         </div>
                     ))}
-                    {dragTabId && dropIndicatorLeft !== null && (
+                    {dragTabId && dropIndicatorOffset !== null && (
                         <div
-                            className="absolute top-0 bottom-0 w-0.5 pointer-events-none z-10"
-                            style={{left: dropIndicatorLeft, backgroundColor: tabAccentColor}}
+                            className={clsx(
+                                'absolute pointer-events-none z-10',
+                                verticalTabs ? 'left-0 right-0 h-0.5' : 'top-0 bottom-0 w-0.5',
+                            )}
+                            style={{
+                                ...(verticalTabs
+                                    ? {top: dropIndicatorOffset}
+                                    : {left: dropIndicatorOffset}),
+                                backgroundColor: tabAccentColor,
+                            }}
                         />
                     )}
                 </div>
-                <button
-                    onClick={() =>
-                        addTab({
-                            type: 'console',
-                            ...(isMultiDb ? {schema: selectedDatabases[0]} : {}),
-                        })
+                {/* Beside the tabs when horizontal, a row above them when vertical. */}
+                <div
+                    className={
+                        verticalTabs
+                            ? 'order-first flex h-9 shrink-0 border-b border-default [&>:first-child]:border-l-0'
+                            : 'contents'
                     }
-                    className="flex items-center justify-center w-9 h-full text-muted hover:text-primary hover:bg-surface-secondary border-l border-default transition-colors shrink-0"
-                    title={t('editor.newConsole')}
                 >
-                    <Plus size={16} />
-                </button>
-                <button
-                    onClick={handleOpenSqlFile}
-                    className="flex items-center justify-center w-9 h-full text-accent-info hover:text-primary hover:bg-surface-secondary border-l border-default transition-colors shrink-0"
-                    title={t('editor.openSqlFile')}
-                >
-                    <FolderOpen size={16} />
-                </button>
-                <button
-                    onClick={() => addTab({type: 'query_builder'})}
-                    className="flex items-center justify-center w-9 h-full text-accent-secondary hover:text-primary hover:bg-surface-secondary border-l border-default transition-colors shrink-0"
-                    title={t('editor.newVisualQuery')}
-                >
-                    <Network size={16} />
-                </button>
-                <button
-                    onClick={async () => {
-                        if (!activeConnectionId) return;
-                        const title = 'Notebook';
-                        const {notebookId} = await createNotebook(
-                            title,
-                            activeConnectionId,
-                            client,
-                        );
-                        addTab({
-                            type: 'notebook',
-                            notebookId,
-                            ...(isMultiDb ? {schema: selectedDatabases[0]} : {}),
-                        });
-                    }}
-                    className="flex items-center justify-center w-9 h-full text-accent-warning hover:text-primary hover:bg-surface-secondary border-l border-default transition-colors shrink-0"
-                    title={t('editor.newNotebook')}
-                >
-                    <BookOpen size={16} />
-                </button>
+                    <button
+                        onClick={() =>
+                            addTab({
+                                type: 'console',
+                                ...(isMultiDb ? {schema: selectedDatabases[0]} : {}),
+                            })
+                        }
+                        className="flex items-center justify-center w-9 h-full text-muted hover:text-primary hover:bg-surface-secondary border-l border-default transition-colors shrink-0"
+                        title={t('editor.newConsole')}
+                    >
+                        <Plus size={16} />
+                    </button>
+                    <button
+                        onClick={handleOpenSqlFile}
+                        className="flex items-center justify-center w-9 h-full text-accent-info hover:text-primary hover:bg-surface-secondary border-l border-default transition-colors shrink-0"
+                        title={t('editor.openSqlFile')}
+                    >
+                        <FolderOpen size={16} />
+                    </button>
+                    <button
+                        onClick={() => addTab({type: 'query_builder'})}
+                        className="flex items-center justify-center w-9 h-full text-accent-secondary hover:text-primary hover:bg-surface-secondary border-l border-default transition-colors shrink-0"
+                        title={t('editor.newVisualQuery')}
+                    >
+                        <Network size={16} />
+                    </button>
+                    <button
+                        onClick={async () => {
+                            if (!activeConnectionId) return;
+                            const title = 'Notebook';
+                            const {notebookId} = await createNotebook(
+                                title,
+                                activeConnectionId,
+                                client,
+                            );
+                            addTab({
+                                type: 'notebook',
+                                notebookId,
+                                ...(isMultiDb ? {schema: selectedDatabases[0]} : {}),
+                            });
+                        }}
+                        className="flex items-center justify-center w-9 h-full text-accent-warning hover:text-primary hover:bg-surface-secondary border-l border-default transition-colors shrink-0"
+                        title={t('editor.newNotebook')}
+                    >
+                        <BookOpen size={16} />
+                    </button>
+                </div>
             </div>
 
             {activeTab &&
                 !isNotebookTab &&
                 !isUsersTab &&
+                activeTab.type !== 'plugin-workspace' &&
                 queryConnection?.params.driver !== 'cosmos-nosql' && (
                     <ServiceQueryControls
                         key={activeTab.id}
@@ -5719,12 +6335,12 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 />
             )}
 
-            {/* Toolbar — hidden for notebook and users tabs. A size container so buttons can
+            {/* Toolbar — hidden for full-height workspace, notebook and users tabs. A size container so buttons can
           collapse to icon-only in narrow split panes; the explicit z-index
           keeps its dropdowns above the editor and the table toolbar (z-30):
           the container creates a stacking context that would otherwise paint
           below later siblings. */}
-            {!isNotebookTab && !isUsersTab && (
+            {!isNotebookTab && !isUsersTab && !isPluginWorkspaceTab && (
                 <div className="@container relative z-40 flex items-center py-2 pl-2 pr-3 border-b border-default bg-elevated gap-1.5 @[560px]:gap-2 h-[50px]">
                     {!activeTab.readOnly && activeTab.isLoading ? (
                         <button
@@ -5860,6 +6476,20 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                             <WrapText size={16} />
                             <span className="hidden @[640px]:inline whitespace-nowrap">
                                 {t('editor.formatSql')}
+                            </span>
+                        </button>
+                    )}
+
+                    {!isTableTab && driverSupportsDmlPreview && (
+                        <button
+                            onClick={handleDmlPreviewAction}
+                            disabled={!activeConnectionId || dmlPreviewLoading}
+                            className="flex items-center gap-2 px-2 @[640px]:px-3 py-1.5 bg-surface-secondary hover:bg-surface text-primary rounded text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed border border-strong shrink-0 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                            title={t('editor.dmlPreview.action')}
+                        >
+                            <Eye size={16} />
+                            <span className="hidden @[640px]:inline whitespace-nowrap">
+                                {t('editor.dmlPreview.action')}
                             </span>
                         </button>
                     )}
@@ -6007,12 +6637,43 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 role="menu"
                                 className="absolute top-full right-0 mt-1 min-w-44 w-max max-w-[calc(100cqw-1rem)] bg-elevated border border-strong rounded-md shadow-xl z-50 flex flex-col py-1 overflow-hidden"
                             >
+                                {showExportScope && (
+                                    <div
+                                        role="group"
+                                        aria-label={t('editor.exportScope')}
+                                        className="flex gap-1 mx-2 mt-1 mb-1.5 p-0.5 rounded bg-surface-secondary border border-strong"
+                                    >
+                                        {(['all', 'loaded'] as const).map((scope) => (
+                                            <button
+                                                key={scope}
+                                                type="button"
+                                                role="menuitemradio"
+                                                aria-checked={exportScope === scope}
+                                                onClick={() =>
+                                                    setExportScopeChoice({
+                                                        target: exportScopeTarget,
+                                                        scope,
+                                                    })
+                                                }
+                                                className={clsx(
+                                                    'flex-1 px-2 py-1 rounded text-xs whitespace-nowrap transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus',
+                                                    exportScope === scope
+                                                        ? 'bg-accent-primary/15 text-accent'
+                                                        : 'text-secondary hover:text-primary',
+                                                )}
+                                            >
+                                                {scope === 'all'
+                                                    ? t('editor.exportScopeAll')
+                                                    : t('editor.exportScopeLoaded')}
+                                            </button>
+                                        ))}
+                                    </div>
+                                )}
                                 <button
                                     type="button"
                                     role="menuitem"
                                     onClick={handleExportCSV}
-                                    disabled={!hasLoadedExportRows}
-                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary enabled:hover:bg-accent-primary/15 enabled:hover:text-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary hover:bg-accent-primary/15 hover:text-accent transition-colors whitespace-nowrap focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
                                 >
                                     <FileText size={14} className="shrink-0 opacity-80" />
                                     <span className="flex-1">CSV</span>
@@ -6022,8 +6683,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                     type="button"
                                     role="menuitem"
                                     onClick={handleExportJSON}
-                                    disabled={!hasLoadedExportRows}
-                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary enabled:hover:bg-accent-primary/15 enabled:hover:text-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary hover:bg-accent-primary/15 hover:text-accent transition-colors whitespace-nowrap focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
                                 >
                                     <FileJson size={14} className="shrink-0 opacity-80" />
                                     <span className="flex-1">JSON</span>
@@ -6033,17 +6693,17 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                     type="button"
                                     role="menuitem"
                                     onClick={handleExportNDJSON}
-                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary hover:bg-accent-primary/15 hover:text-accent transition-colors whitespace-nowrap"
+                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary hover:bg-accent-primary/15 hover:text-accent transition-colors whitespace-nowrap focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
                                 >
                                     <FileJson size={14} className="shrink-0 opacity-80" />
-                                    <span className="flex-1">{t('editor.exportLoadedNdjson')}</span>
+                                    <span className="flex-1">NDJSON</span>
                                     <span className="text-xs text-muted">.ndjson</span>
                                 </button>
                                 <button
+                                    type="button"
                                     role="menuitem"
                                     onClick={handleExportMarkdown}
-                                    disabled={!hasLoadedExportRows}
-                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary enabled:hover:bg-accent-primary/15 enabled:hover:text-accent transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary hover:bg-accent-primary/15 hover:text-accent transition-colors whitespace-nowrap focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
                                 >
                                     <FileText size={14} className="shrink-0 opacity-80" />
                                     <span className="flex-1">Markdown</span>
@@ -6056,8 +6716,18 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                     className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary hover:bg-accent-primary/15 hover:text-accent transition-colors whitespace-nowrap focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
                                 >
                                     <FileCode size={14} className="shrink-0 opacity-80" />
-                                    <span className="flex-1">{t('editor.exportLoadedHtml')}</span>
+                                    <span className="flex-1">HTML</span>
                                     <span className="text-xs text-muted">.html</span>
+                                </button>
+                                <button
+                                    type="button"
+                                    role="menuitem"
+                                    onClick={handleExportXlsx}
+                                    className="flex items-center gap-2.5 text-left px-3 py-2 text-sm text-secondary hover:bg-accent-primary/15 hover:text-accent transition-colors whitespace-nowrap focus-visible:outline focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-focus"
+                                >
+                                    <FileSpreadsheet size={14} className="shrink-0 opacity-80" />
+                                    <span className="flex-1">Excel</span>
+                                    <span className="text-xs text-muted">.xlsx</span>
                                 </button>
                             </div>
                         )}
@@ -6110,6 +6780,24 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 if (tab.type === 'table') return null;
 
                 const isActive = tab.id === activeTabId;
+
+                if (tab.type === 'plugin-workspace') {
+                    return (
+                        <div
+                            key={tab.id}
+                            style={{display: isActive ? 'flex' : 'none'}}
+                            className="flex flex-1 flex-col min-h-0 overflow-hidden"
+                        >
+                            <PluginWorkspaceView
+                                tab={tab}
+                                driver={activeDriver}
+                                schema={activeSchema ?? null}
+                                connectionName={activeConnectionName}
+                                workspaceActive={isActive}
+                            />
+                        </div>
+                    );
+                }
 
                 // Users tabs get full-height rendering (no SQL editor / results panel)
                 if (tab.type === 'users') {
@@ -6170,6 +6858,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 foldPreview
                                 cursorStatus
                                 diagnostics={isActive ? sqlDiagnostics : undefined}
+                                inlineCompletion={isActive ? inlineCompletion : undefined}
                                 onChange={(val) => {
                                     // Debounced Monaco edits can arrive after this tab becomes
                                     // inactive. The callback belongs to the tab's stable id;
@@ -6183,6 +6872,11 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 }}
                                 onRun={handleRunButton}
                                 onRunAll={handleRunAll}
+                                onRunStatement={
+                                    settings.editorStatementRunButtons !== false && !tab.readOnly
+                                        ? (sql) => runFromEditor(sql, tab.id)
+                                        : undefined
+                                }
                                 onRunContextChange={isActive ? handleRunContextChange : undefined}
                                 onMount={(editor, monaco) =>
                                     handleEditorMount(editor, monaco, tab.id)
@@ -6212,7 +6906,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 {/* AI dropdown — only if AI enabled */}
                                 {settings.aiEnabled && (
                                     <AiDropdownButton
-                                        onGenerate={() => setIsAiModalOpen(true)}
+                                        onGenerate={() => {
+                                            setAiFixPrompt(null);
+                                            setIsAiModalOpen(true);
+                                        }}
                                         onExplain={() => setIsAiExplainModalOpen(true)}
                                         disableAll={!activeConnectionId}
                                         disableExplain={!tab.query?.trim()}
@@ -6225,7 +6922,10 @@ export const Editor = ({commandScopeId}: EditorProps) => {
             })}
 
             {/* Resize Bar & Results Panel */}
-            {!isNotebookTab && !isUsersTab && (isTableTab || !isResultsCollapsed) ? (
+            {!isNotebookTab &&
+            !isUsersTab &&
+            !isPluginWorkspaceTab &&
+            (isTableTab || !isResultsCollapsed) ? (
                 <>
                     {isTableTab ? (
                         <TableToolbar
@@ -6448,7 +7148,25 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                 <p className="text-sm">{t('editor.executingQuery')}</p>
                             </div>
                         ) : activeTab.error ? (
-                            <ErrorDisplay error={activeTab.error} t={t} />
+                            <ErrorDisplay
+                                error={activeTab.error}
+                                t={t}
+                                onFixWithAi={
+                                    settings.aiEnabled &&
+                                    activeConnectionId &&
+                                    activeTab.query?.trim()
+                                        ? () => {
+                                              setAiFixPrompt(
+                                                  buildFixQueryPrompt(
+                                                      activeTab.query,
+                                                      activeTab.error ?? '',
+                                                  ),
+                                              );
+                                              setIsAiModalOpen(true);
+                                          }
+                                        : undefined
+                                }
+                            />
                         ) : shouldShowStatementSuccess(activeTab) ? (
                             // Non-SELECT statement (INSERT/UPDATE/DELETE/DDL): no result set,
                             // so surface an explicit success message instead of an empty grid.
@@ -6759,44 +7477,36 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                         {!showResultChart && (
                                             <div className="flex items-center gap-1 text-secondary">
                                                 <Copy size={13} className="shrink-0" />
-                                                <select
+                                                <Select
+                                                    variant="inline"
                                                     value={copyFormat}
-                                                    onChange={(e) =>
-                                                        setCopyFormat(e.target.value as CopyFormat)
+                                                    onChange={(value) =>
+                                                        setCopyFormat(value as CopyFormat)
                                                     }
-                                                    className="bg-transparent border-none text-[11px] text-secondary hover:text-primary focus:outline-none cursor-pointer appearance-none pr-3 font-medium uppercase tracking-wide"
-                                                    title={t('settings.copyFormat')}
-                                                    style={CHEVRON_SELECT_STYLE}
-                                                >
-                                                    <option value="csv">CSV</option>
-                                                    <option value="json">JSON</option>
-                                                    <option value="sql-insert">SQL INSERT</option>
-                                                    <option value="sql-update">SQL UPDATE</option>
-                                                    <option value="markdown">Markdown</option>
-                                                </select>
+                                                    ariaLabel={t('settings.copyFormat')}
+                                                    searchable={false}
+                                                    options={COPY_FORMAT_OPTIONS}
+                                                    labels={COPY_FORMAT_LABELS}
+                                                    className="w-auto shrink-0"
+                                                    triggerClassName="uppercase tracking-wide"
+                                                />
                                                 {copyFormat === 'csv' && (
-                                                    <select
+                                                    <Select
+                                                        variant="inline"
                                                         value={csvDelimiter}
-                                                        onChange={(e) =>
-                                                            setCsvDelimiter(e.target.value)
-                                                        }
-                                                        className="bg-transparent border-none text-[11px] text-secondary hover:text-primary focus:outline-none cursor-pointer appearance-none pr-3 font-medium tracking-wide"
-                                                        title={t('settings.csvDelimiter')}
-                                                        style={CHEVRON_SELECT_STYLE}
-                                                    >
-                                                        <option value=",">
-                                                            {t('settings.delimiterComma')}
-                                                        </option>
-                                                        <option value=";">
-                                                            {t('settings.delimiterSemicolon')}
-                                                        </option>
-                                                        <option value={'\t'}>
-                                                            {t('settings.delimiterTab')}
-                                                        </option>
-                                                        <option value="|">
-                                                            {t('settings.delimiterPipe')}
-                                                        </option>
-                                                    </select>
+                                                        onChange={setCsvDelimiter}
+                                                        ariaLabel={t('settings.csvDelimiter')}
+                                                        searchable={false}
+                                                        options={CSV_DELIMITER_OPTIONS}
+                                                        labels={{
+                                                            ',': t('settings.delimiterComma'),
+                                                            ';': t('settings.delimiterSemicolon'),
+                                                            '\t': t('settings.delimiterTab'),
+                                                            '|': t('settings.delimiterPipe'),
+                                                        }}
+                                                        className="w-auto shrink-0"
+                                                        triggerClassName="tracking-wide"
+                                                    />
                                                 )}
                                                 {(copyFormat === 'csv' ||
                                                     copyFormat === 'markdown') && (
@@ -6943,6 +7653,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                                 data={activeTab.result?.rows || []}
                                                 tableName={activeTab.activeTable}
                                                 pkColumns={rowIdentity?.columns ?? null}
+                                                isKeyless={rowIdentity?.isKeyless}
                                                 autoIncrementColumns={
                                                     activeTab.autoIncrementColumns
                                                 }
@@ -6965,7 +7676,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                                 }
                                                 connectionId={activeTab.connectionId}
                                                 serviceReference={activeTab.result?.service}
-                                                schema={activeTab.schema ?? activeSchema}
+                                                schema={activeTabQuerySchema}
                                                 database={activeTab.database}
                                                 onRefresh={handleRefresh}
                                                 onEditingChange={handleEditingChange}
@@ -6983,7 +7694,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                                     handleMarkMultipleForDeletion
                                                 }
                                                 onDuplicateRow={handleDuplicateRow}
-                                                selectedRows={new Set(activeTab.selectedRows || [])}
+                                                selectedRows={selectedRowIndices}
                                                 onSelectionChange={handleSelectionChange}
                                                 copyFormat={copyFormat}
                                                 csvDelimiter={csvDelimiter}
@@ -7035,7 +7746,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                             connectionId={activeConnectionId}
                                             driver={activeDriver}
                                             capabilities={activeCapabilities}
-                                            schema={activeSchema}
+                                            schema={activeTabQuerySchema}
                                             database={
                                                 activeTab?.database ??
                                                 activeDatabaseName ??
@@ -7056,7 +7767,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                         )}
                     </div>
                 </>
-            ) : (
+            ) : isPluginWorkspaceTab ? null : (
                 // Show Results Button (when collapsed)
                 <div className="h-10 bg-elevated border-t border-default flex items-center justify-end px-2">
                     <button
@@ -7095,6 +7806,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 onClose={() => setIsQuerySelectionModalOpen(false)}
             />
             <ConfirmModal
+                key={dangerousQuery?.confirmationId}
                 isOpen={!!dangerousQuery}
                 onClose={() => resolveDangerousQuery(false)}
                 onConfirm={() => resolveDangerousQuery(true)}
@@ -7151,10 +7863,13 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 isOpen={isAiModalOpen}
                 onClose={() => setIsAiModalOpen(false)}
                 connectionId={activeConnectionId ?? undefined}
-                schema={activeTab?.schema ?? activeSchema ?? undefined}
+                schema={activeTabQuerySchema ?? undefined}
                 database={activeTab?.database}
+                initialPrompt={aiFixPrompt ?? undefined}
                 onInsert={(q) => {
                     updateActiveTab({query: q});
+                    // A fix is only inserted so the user can review it before running.
+                    if (aiFixPrompt !== null) return;
                     // AI-generated SQL uses the same production-first safety pipeline.
                     void runQuery(q, 1);
                 }}
@@ -7172,7 +7887,7 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 }}
                 query={visualExplainQuery ?? activeTab?.query ?? ''}
                 connectionId={activeConnectionId ?? ''}
-                schema={activeTab?.schema ?? activeSchema ?? undefined}
+                schema={activeTabQuerySchema ?? undefined}
                 database={activeTab?.database}
             />
             <ExplainSelectionModal
@@ -7183,6 +7898,21 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                     openExplainForQuery(q);
                 }}
                 onClose={() => setIsExplainSelectionOpen(false)}
+            />
+            <DmlPreviewModal
+                isOpen={isDmlPreviewOpen}
+                onClose={() => {
+                    dmlPreviewGenerationRef.current++;
+                    setIsDmlPreviewOpen(false);
+                    setDmlPreviewLoading(false);
+                }}
+                preview={dmlPreview}
+                error={dmlPreviewError}
+                loading={dmlPreviewLoading}
+                onRunStatement={(sql) => {
+                    setIsDmlPreviewOpen(false);
+                    void runQuery(sql, 1, dmlPreviewTabId);
+                }}
             />
             {tabContextMenu &&
                 (() => {
@@ -7229,9 +7959,13 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                                           },
                                       ]
                                     : []),
-                                ...(!['console', 'notebook', 'query_builder', 'users'].includes(
-                                    contextTab?.type ?? '',
-                                )
+                                ...(![
+                                    'console',
+                                    'notebook',
+                                    'query_builder',
+                                    'users',
+                                    'plugin-workspace',
+                                ].includes(contextTab?.type ?? '')
                                     ? [
                                           {
                                               label: t('editor.convertToConsole'),
@@ -7340,8 +8074,22 @@ export const Editor = ({commandScopeId}: EditorProps) => {
                 fileName={exportState.fileName}
                 errorMessage={exportState.errorMessage}
                 warningMessage={exportState.warningMessage}
-                onCancel={cancelExport}
+                onCancel={exportState.cancellable ? cancelExport : undefined}
                 onClose={closeExportModal}
+            />
+            <LinkedFileConflictModal
+                isOpen={linkedConflict !== null && linkedConflictTab !== undefined}
+                kind={linkedConflict?.kind ?? 'modified'}
+                fileName={linkedConflictTab?.title ?? ''}
+                busy={isResolvingLinkedConflict}
+                onClose={() => setLinkedConflict(null)}
+                onOverwrite={() => void resolveLinkedConflict('overwrite')}
+                onReload={() => void resolveLinkedConflict('reload')}
+                onSaveAs={() => {
+                    const tab = linkedConflictTab;
+                    setLinkedConflict(null);
+                    if (tab) void handleSaveSqlFile(tab, true);
+                }}
             />
             <QueryParamsModal
                 isOpen={queryParamsModal.isOpen}

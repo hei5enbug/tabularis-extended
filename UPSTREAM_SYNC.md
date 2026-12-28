@@ -55,10 +55,10 @@ To give up, run `git merge --abort`. The `sync/upstream-<tag>` branch stays, so 
 
 ## Conflict hotspots
 
-These upstream files carry the most fork changes against `v0.32.0`, so they are the most likely to conflict. The
+These upstream files carry the most fork changes against `v0.35.0`, so they are the most likely to conflict. The
 list is based on how many lines changed, not on a tested merge.
 
-- `src-tauri/src/plugins/driver.rs` (about 930 changed lines)
+- `src-tauri/src/plugins/driver.rs` (about 880 changed lines)
 - `src-tauri/src/application/connections.rs`
 - `packages/web-ui/src/pages/Editor.tsx`
 - `src-tauri/src/persistence.rs`

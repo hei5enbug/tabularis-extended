@@ -389,3 +389,59 @@ async fn 외부_설정이_게시되어도_무효화_hook_실패는_fresh_get을_
     // then
     assert_eq!(actual.unwrap_err().code, ErrorCode::AuthRequired);
 }
+
+/// Sets the fields the desktop editor keeps in the legacy connection file.
+fn set_host_policy(harness: &Harness, read_only: bool, mode: crate::models::McpApprovalMode) {
+    let mut file = persistence::load_connections_file(harness.connections.path()).unwrap();
+    file.connections[0].params.read_only = read_only;
+    file.connections[0].params.mcp_approval_mode = Some(Some(mode));
+    persistence::save_connections_file(harness.connections.path(), &file).unwrap();
+}
+
+#[tokio::test]
+async fn 읽기_전용_연결은_gui와_mcp_쓰기를_모두_막는다() {
+    // given
+    let harness = Harness::new().await;
+    let writable = harness.connections.get("fixture").await.unwrap();
+    set_host_policy(&harness, true, crate::models::McpApprovalMode::Off);
+    let read_only = harness.connections.get("fixture").await.unwrap();
+    // when
+    let mut actual = Vec::new();
+    for connection in [&writable, &read_only] {
+        for transport in [CallerTransport::Gui, CallerTransport::Mcp] {
+            let caller = caller(transport);
+            let permission = harness.policy.permission(connection, &caller).await;
+            actual.push(permission.unwrap().allow_writes);
+        }
+    }
+    // then
+    assert_eq!(actual, [true, true, false, false]);
+}
+
+#[tokio::test]
+async fn 연결별_승인_모드는_전역_설정보다_우선하고_설정_수정_뒤에도_남는다() {
+    use crate::{models::McpApprovalMode, services::policy::ApprovalMode};
+    // given
+    let harness = Harness::new().await;
+    set_host_policy(&harness, true, McpApprovalMode::All);
+    let original = harness.connections.get("fixture").await.unwrap();
+    // when
+    let updated = harness
+        .connections
+        .update(
+            "fixture",
+            original.version,
+            json!({"settings":{"host":"changed.example","database":"fixture"}}),
+        )
+        .await
+        .unwrap();
+    let mode = harness
+        .policy
+        .approval_mode(&updated, &caller(CallerTransport::Mcp))
+        .await
+        .unwrap();
+    // then
+    assert_eq!(updated.settings["host"], "changed.example");
+    assert!(updated.read_only);
+    assert!(matches!(mode, ApprovalMode::All));
+}
