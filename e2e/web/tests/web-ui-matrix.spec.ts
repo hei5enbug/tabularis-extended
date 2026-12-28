@@ -34,7 +34,7 @@ interface DriverManifest {
 }
 
 interface DatabaseFixture {
-    name: 'sqlite' | 'mysql';
+    name: 'sqlite' | 'postgres' | 'mysql';
     params: ConnectionParameters;
     identityQuery: string;
     expectedIdentity: string;
