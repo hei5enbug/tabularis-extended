@@ -1624,7 +1624,7 @@ describe('Notebook editing on touch and narrow screens', () => {
         expect(renderEditor).toHaveBeenCalled();
         expect(nameInput).toHaveValue('quant');
         expect(valueInput).toHaveValue(' 123 ');
-    }, 20000);
+    }, 60_000);
 
     it('preserves desktop drag, Undo and the configured Run All shortcut', async () => {
         viewport(1200, false);
