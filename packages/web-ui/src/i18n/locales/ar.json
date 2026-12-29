@@ -3254,6 +3254,8 @@
       "showRow": "عرض الصف {{row}} في الشبكة",
       "moreRows": "و{{count}} صفًا آخر",
       "emptyNoRowsTitle": "لا توجد صفوف للرسم",
+      "emptySpatialTitle": "تحتوي هذه النتيجة على عمود مكاني",
+      "emptySpatialHint": "يمكن عرض الأشكال على الخريطة المكانية لإضافة Spatial.",
       "emptyNoColumnsTitle": "لا توجد أعمدة لخط العرض وخط الطول",
       "emptyNoColumnsHint": "تحتاج الخريطة إلى عمودين رقميين: أحدهما لخط العرض والآخر لخط الطول.",
       "emptyMaskedTitle": "أعمدة الإحداثيات مقنّعة",

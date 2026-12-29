@@ -51,7 +51,7 @@ ZIP은 운영체제 공통이며 실제 설치 동작은 각 운영체제의 호
 | Windows | `%APPDATA%\tabularis\plugins\drivers\spatial\` |
 
 앱을 다시 열고 설정의 Plugins에서 `spatial`을 활성화합니다. 이 경로는 UI 전용 `driver` 패키지이며
-새 PostgreSQL 드라이버 실행 파일을 설치하지 않습니다. 기존 PostgreSQL 테이블 화면의 `Map` 버튼으로
+새 PostgreSQL 드라이버 실행 파일을 설치하지 않습니다. 기존 PostgreSQL 테이블 화면의 `지도` 버튼으로
 기본 지도를 엽니다. 지원 범위는 [사용 안내](usage.md)를 확인하세요.
 
 ## 공통 서비스 호스트 실행

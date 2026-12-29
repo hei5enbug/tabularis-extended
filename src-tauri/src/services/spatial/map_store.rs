@@ -74,6 +74,12 @@ struct MapRecord {
     source_bindings: BTreeMap<String, CursorBinding>,
 }
 impl MapRecord {
+    fn last_change_ms(&self) -> u64 {
+        self.ledger
+            .iter()
+            .map(|entry| entry.created_at_ms)
+            .fold(self.create_entry.created_at_ms, u64::max)
+    }
     fn public(&self, replayed: bool) -> StoredMap {
         StoredMap {
             map: self.state.clone(),
@@ -269,6 +275,13 @@ impl MapStore {
         }
         publication
     }
+    fn discard_unsaved(&self, id: &str) -> ServiceResult<()> {
+        let _lock = self.map_lock(id)?;
+        if self.read_record(id)?.checkpoint_ms.is_some() {
+            return Err(failure(ErrorCode::ResourceLimit));
+        }
+        std::fs::remove_file(self.path(id)?).map_err(|_| failure(ErrorCode::PermissionDenied))
+    }
     pub fn get(&self, id: &str, caller: &CallerContext) -> ServiceResult<StoredMap> {
         let _lock = self.map_lock(id)?;
         let record = self.read_record(id)?;
@@ -323,6 +336,7 @@ impl MapStore {
         opaque_id(&request.request_id)?;
         let _global = self.global_lock()?;
         let ids = self.ids_locked()?;
+        let mut unsaved: Option<(u64, String)> = None;
         for id in &ids {
             let record = self.read_record(id)?;
             if record.owner == caller.caller_id
@@ -335,9 +349,19 @@ impl MapStore {
                 confirm_published(lease)?;
                 return Ok(record.public(true));
             }
+            if record.owner == caller.caller_id && record.checkpoint_ms.is_none() {
+                let candidate = (record.last_change_ms(), id.clone());
+                if unsaved.as_ref().is_none_or(|oldest| candidate < *oldest) {
+                    unsaved = Some(candidate);
+                }
+            }
         }
-        if ids.len() >= self.limits.maps || self.path(&map.map_id)?.exists() {
+        if self.path(&map.map_id)?.exists() {
             return Err(failure(ErrorCode::ResourceLimit));
+        }
+        if ids.len() >= self.limits.maps {
+            let (_, id) = unsaved.ok_or_else(|| failure(ErrorCode::ResourceLimit))?;
+            self.discard_unsaved(&id)?;
         }
         let _map = self.map_lock(&map.map_id)?;
         let record = MapRecord {

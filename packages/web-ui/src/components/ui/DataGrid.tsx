@@ -133,7 +133,12 @@ import {useSettings} from '@/hooks/useSettings';
 import {getNullDisplayLabel} from '@/utils/nullDisplay';
 import {useTabularisClient} from '@/hooks/useTabularisClient';
 import {useJsonEditorActivity} from '@/hooks/useJsonEditorActivity';
-import {isGeometricType, formatGeometricValue} from '@/utils/geometry';
+import {
+    formatGeometricValue,
+    isGeometricType,
+    isSpatialValue,
+    isUnchangedGeometry,
+} from '@/utils/geometry';
 import {isBlobColumn, isBlobWireFormat} from '@/utils/blob';
 import {isJsonColumn, isJsonContent, isStructuredValue} from '@/utils/json';
 import {supportsEmptyString} from '@/utils/text';
@@ -1005,6 +1010,7 @@ export const DataGrid = React.memo(function DataGrid({
     const isJsonCellTarget = useCallback(
         (colType: string | undefined, value: unknown): boolean => {
             if (colType && isJsonColumn(colType)) return true;
+            if (isSpatialValue(value)) return false;
             if (isStructuredValue(value)) return true;
             if (!detectJsonInTextColumns) return false;
             if (isJsonContent(value)) return true;
@@ -2221,7 +2227,9 @@ export const DataGrid = React.memo(function DataGrid({
             const originalValue = row[colIndex];
 
             // Check if value changed (handling string/number differences)
-            const isUnchanged = String(value) === String(originalValue);
+            const isUnchanged =
+                String(value) === String(originalValue) ||
+                isUnchangedGeometry(value, originalValue);
 
             if (isUnchanged && !onPendingChange) {
                 closeEditor();

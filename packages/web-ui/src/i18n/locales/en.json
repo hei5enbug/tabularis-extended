@@ -3222,6 +3222,8 @@
       "showRow": "Show row {{row}} in the grid",
       "moreRows": "and {{count}} more rows",
       "emptyNoRowsTitle": "No rows to plot",
+      "emptySpatialTitle": "This result has a spatial column",
+      "emptySpatialHint": "Its shapes can be viewed on the spatial map of the Spatial plugin.",
       "emptyNoColumnsTitle": "No latitude and longitude columns",
       "emptyNoColumnsHint": "The map needs two numeric columns: one for latitude and one for longitude.",
       "emptyMaskedTitle": "Coordinate columns are masked",

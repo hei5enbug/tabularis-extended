@@ -1,7 +1,6 @@
 import * as api from "@tabularis/plugin-api";
 import type { SlotComponentProps } from "@tabularis/plugin-api";
 import "maplibre-gl/dist/maplibre-gl.css";
-import "./styles.css";
 import { CompatToolbar } from "./compat";
 import { MapToolbar } from "./MapToolbar";
 import { MapRenderer } from "./MapRenderer";

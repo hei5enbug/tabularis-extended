@@ -31,6 +31,12 @@ vi.mock('@/hooks/usePlatformCapabilities', () => ({
     usePlatformCapabilities: () => ({downloadFile}),
 }));
 
+vi.mock('@/components/ui/SlotAnchor', () => ({
+    SlotAnchor: ({name, context}: {name: string; context: unknown}) => (
+        <div data-testid={name}>{JSON.stringify(context)}</div>
+    ),
+}));
+
 const settings = vi.hoisted(() => ({current: {} as Record<string, unknown>}));
 vi.mock('@/hooks/useSettings', () => ({useSettings: () => ({settings: settings.current})}));
 
@@ -311,6 +317,42 @@ describe('ResultMap', () => {
         renderMap({result: result(['name', 'lat'], [['a', 1]])});
         expect(screen.getByText('editor.resultMap.emptyNoColumnsTitle')).toBeInTheDocument();
         expect(screen.queryByRole('application')).not.toBeInTheDocument();
+    });
+
+    it('offers the plugin map for a PostGIS result instead of asking for coordinate columns', () => {
+        const geom = {kind: 'spatial', encoding: 'ewkb-base64', value: 'AQ=='};
+        renderMap({
+            result: result(
+                ['id', 'area', 'geom'],
+                [
+                    [1, 2, null],
+                    [2, 3, geom],
+                ],
+                {
+                    service: {
+                        connectionId: 'c1',
+                        driverId: 'postgresql-plus',
+                        resultId: 'r1',
+                        resultSetIndex: 0,
+                        resultGeneration: 1,
+                        resultRowOffset: 0,
+                    } as unknown as QueryResult['service'],
+                },
+            ),
+        });
+        expect(screen.getByText('editor.resultMap.emptySpatialTitle')).toBeInTheDocument();
+        expect(screen.queryByText('editor.resultMap.emptyPickTitle')).not.toBeInTheDocument();
+        expect(
+            JSON.parse(screen.getByTestId('data-grid.toolbar.actions').textContent ?? ''),
+        ).toEqual({
+            connectionId: 'c1',
+            driver: 'postgresql-plus',
+            resultId: 'r1',
+            resultSetIndex: 0,
+            resultGeneration: 1,
+            tableName: null,
+            schema: null,
+        });
     });
 
     it('handles an empty valid set and an empty result', () => {

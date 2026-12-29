@@ -3163,6 +3163,8 @@
       "showRow": "在表格中顯示第 {{row}} 列",
       "moreRows": "另有 {{count}} 列",
       "emptyNoRowsTitle": "沒有可繪製的列",
+      "emptySpatialTitle": "此結果包含空間欄位",
+      "emptySpatialHint": "可在 Spatial 外掛的空間地圖中檢視圖形。",
       "emptyNoColumnsTitle": "沒有緯度與經度欄位",
       "emptyNoColumnsHint": "地圖需要兩個數值欄位：一個是緯度，一個是經度。",
       "emptyMaskedTitle": "座標欄位已遮罩",

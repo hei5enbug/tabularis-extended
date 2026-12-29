@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { validateRequest, validateResponse } from "./schema";
 import { cameraBounds, countGeometry, PAGE_LIMIT, parsePage, validateBasemap, WORLD } from "../src/models";
-import { displayFeatures } from "../src/render";
+import { displayFeatures } from "../src/canvas";
 import { pageFixture, rawWrapper, response } from "./fixtures";
 import postgisPage from "./fixtures/postgis-page.json";
 

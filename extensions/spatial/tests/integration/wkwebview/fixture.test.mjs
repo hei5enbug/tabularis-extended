@@ -236,7 +236,7 @@ test('상대 실행파일과 60초를 넘는 실행 요청은 시작하지 않�
 function performanceReportFixture() {
   const pages = makePerformancePages(), dataset = performanceExpectations(pages);
   return { ...reportFixture(), mode: 'performance', performance: { measurement: 'requestAnimationFrame_gap_ms', threshold_ms: 100, allowed_over_threshold: 1, preparation_before_measurement: true,
-    dataset, returned_pages: structuredClone(dataset.pages), worker_feature_count: 10000, worker_coordinate_count: 250000, rendered_feature_count: 10000, rendered_coordinate_count: 250000, listed_feature_count: 100, last_feature_id: 'v1-query:0:9999',
+    dataset, returned_pages: structuredClone(dataset.pages), worker_feature_count: 10000, worker_coordinate_count: 250000, rendered_feature_count: 10000, list_total: 10000, listed_feature_count: 16, last_feature_id: 'v1-query:0:9999',
     open_ack: { state_version: 0, rendered_version: 0, generation: 1, gui_applied: true }, viewport_ack: { state_version: 1, rendered_version: 1, generation: 2, gui_applied: true }, close_ack: { state_version: 1, rendered_version: 1, generation: 3, gui_applied: true },
     metrics: { workers_started: 1, workers_terminated: 1, worker_messages: 20, worker_geojson: 10, gl_contexts: 1, gl_draws: 50, viewport_gl_draws: 2, assets_created: 2, assets_disposed: 2, subscriptions: 1, unsubscribed: 1, external_attempts: 0, worker_raw_canary: false },
     cleanup: { worker_baseline: true, global_listener_baseline: true, assets_baseline: true, css_baseline: true, canvas_baseline: true, modal_baseline: true, root_shutdown: true, unsubscribed: true, ack_cleanup_complete: true, global_listeners_before: 0, global_listeners_after: 0 },
@@ -292,8 +292,9 @@ test('백 밀리초 초과 gap은 한 번만 허용하고 두 번이면 실패�
 
 test('측정 구간 누락과 counts 위조 및 close 미정리를 거부한다', () => {
   // given
-  const names = ['worker_feature_count', 'worker_coordinate_count', 'rendered_feature_count'];
+  const names = ['worker_feature_count', 'worker_coordinate_count', 'rendered_feature_count', 'list_total'];
   const inputs = names.map(name => { const input = performanceReportFixture(); input.performance[name]--; return input; });
+  const unbounded = performanceReportFixture(); unbounded.performance.listed_feature_count = 101; inputs.push(unbounded);
   const phase = performanceReportFixture(); phase.performance.timing.phases.pop(); inputs.push(phase);
   const cleanup = performanceReportFixture(); cleanup.performance.cleanup.global_listeners_after = 1; inputs.push(cleanup);
   const page = performanceReportFixture(); page.performance.returned_pages[9].feature_count--; inputs.push(page);

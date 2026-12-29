@@ -185,9 +185,14 @@ const assets = {
 };
 const translation = (_key: string, options: { defaultValue: string }) => options.defaultValue;
 const toast = { async showInfo() {}, async showWarning() {}, async showError() { metrics.toasts++; } };
+const setting = { getSetting: (key: string, fallback: unknown) => key === "basemap" ? "offline" : fallback, async setSetting() { throw new Error("UNEXPECTED_SETTING_WRITE"); } };
 const theme = { isDark: true, themeId: "v1", themeName: "V1", colors: { bg: { base: "#111827", elevated: "#1f2937" }, text: { primary: "#f9fafb" }, border: { default: "#4b5563" }, accent: { primary: "#3b82f6" } } };
-Object.assign(window, { React, ReactJSXRuntime, __TABULARIS_API__: { usePluginService: () => service, usePluginModal: () => modal, usePluginAssets: () => assets, usePluginTheme: () => theme, usePluginToast: () => toast, usePluginTranslation: () => translation } });
+Object.assign(window, { React, ReactJSXRuntime, __TABULARIS_API__: { usePluginService: () => service, usePluginModal: () => modal, usePluginAssets: () => assets, usePluginTheme: () => theme, usePluginToast: () => toast, usePluginTranslation: () => translation, usePluginSetting: () => setting, openUrl: async () => {}, copyText: async () => {} } });
 
+const featureList = () => document.querySelector<HTMLElement>(".spatial-map-modal [role=listbox]");
+const featureOptions = () => [...document.querySelectorAll<HTMLElement>(".spatial-map-modal [role=option]")];
+const describeOptions = () => featureOptions().map(option => ({ value: option.dataset.featureId, text: option.textContent }));
+const detailText = () => document.querySelector(".spatial-details")?.textContent ?? "";
 function requireCheck(value: unknown, code: string): asserts value { if (!value) throw new Error(code); }
 async function waitFor(predicate: () => boolean, timeout = 5000): Promise<void> {
   const deadline = performance.now() + timeout;
@@ -227,17 +232,14 @@ export async function start() {
     requireCheck(ackMatches(opened, 0, 1), metrics.gl_contexts === 0 ? "WEBGL_UNAVAILABLE" : "OPEN_ACK_FAILED");
     const canvas = document.querySelector<HTMLCanvasElement>("canvas.maplibregl-canvas");
     phase = "feature_options";
-    await waitFor(() => [...document.querySelectorAll<HTMLSelectElement>("select")].some(value => value.parentElement?.textContent?.startsWith("Feature 선택") && value.options.length === 10));
-    const select = [...document.querySelectorAll<HTMLSelectElement>("select")].find(value => value.parentElement?.textContent?.startsWith("Feature 선택"));
-    requireCheck(select, "FEATURE_SELECT_MISSING");
-    const featureOptions = [...select.options].filter(option => option.value);
-    const originalOptions = featureOptions.map(option => ({ value: option.value, text: option.textContent }));
+    await waitFor(() => featureOptions().length === 9);
+    const originalOptions = describeOptions();
     const css = document.querySelector<HTMLLinkElement>("link[rel=stylesheet]");
     metrics.css_loaded = Boolean(css?.sheet && css.sheet.cssRules.length > 0);
     phase = "selection";
-    select.value = "v1-query:0:0"; select.dispatchEvent(new Event("change", { bubbles: true }));
-    await waitFor(() => operations.includes("spatial.feature") && Boolean(document.querySelector("pre")?.textContent?.includes(CANARY)));
-    const detail = document.querySelector("pre")?.textContent ?? "";
+    featureOptions()[0].click();
+    await waitFor(() => operations.includes("spatial.feature") && detailText().includes(CANARY) && map.version === 1);
+    const detail = detailText();
     const rawDetail = detail.includes(originalPoint().value) && detail.includes(XSS_TEXT) && detail.includes(CANARY);
     const safeText = !document.querySelector(".spatial-map-modal img") && !(window as unknown as { v1UnexpectedImage?: boolean }).v1UnexpectedImage;
     phase = "stale";
@@ -256,9 +258,8 @@ export async function start() {
     phase = "reopen";
     const reopened = await apply("open", map, 4);
     requireCheck(ackMatches(reopened, 2, 4), "REOPEN_ACK_FAILED");
-    await waitFor(() => [...document.querySelectorAll<HTMLSelectElement>("select")].some(value => value.parentElement?.textContent?.startsWith("Feature 선택") && value.options.length === 10));
-    const reopenedSelect = [...document.querySelectorAll<HTMLSelectElement>("select")].find(value => value.parentElement?.textContent?.startsWith("Feature 선택"));
-    const reopenedOptions = [...reopenedSelect!.options].filter(option => option.value);
+    await waitFor(() => featureOptions().length === 9);
+    const reopenedOptions = describeOptions();
     const reopenedCanvas = document.querySelector<HTMLCanvasElement>("canvas.maplibregl-canvas");
     const reopenedCanvasSize = Boolean(reopenedCanvas && reopenedCanvas.width > 0 && reopenedCanvas.height > 0);
     const reopenedCss = document.querySelector<HTMLLinkElement>("link[rel=stylesheet]");
@@ -280,7 +281,7 @@ export async function start() {
       open_ack: ackMatches(opened, 0, 1) && ackMatches(reopened, 2, 4), real_worker: firstCycle.workers_started > 0 && metrics.workers_started > firstCycle.workers_started, worker_geojson: metrics.worker_geojson > 0 && metrics.worker_messages > 0 && !metrics.worker_raw_canary,
       real_webgl: metrics.gl_contexts >= 2 && metrics.gl_draws > 0 && secondDraws, canvas_size: canvasSize && reopenedCanvasSize,
       feature_options: originalOptions.length === 9 && reopenedOptions.length === 9 && page.features.every(feature => originalOptions.some(option => option.value === feature.id) && reopenedOptions.some(option => option.value === feature.id)),
-      null_empty: originalOptions.filter(option => option.text?.includes("NULL/EMPTY")).length === 2 && reopenedOptions.filter(option => option.text?.includes("NULL/EMPTY")).length === 2 && page.features[7].properties.g === null && (page.features[8].properties.g as { is_empty: boolean }).is_empty,
+      null_empty: [originalOptions, reopenedOptions].every(options => options.filter(option => option.text?.includes("좌표 없음")).length === 1 && options.filter(option => option.text?.includes("빈 도형")).length === 1) && page.features[7].properties.g === null && (page.features[8].properties.g as { is_empty: boolean }).is_empty,
       css_loaded: metrics.css_loaded, raw_detail: rawDetail, safe_text: safeText,
       stale_rejected: staleVersion.gui_applied === false && staleVersion.rendered_version === null && staleGeneration.gui_applied === false && staleGeneration.rendered_version === null,
       updated_ack: ackMatches(updated, 2, 2), close_ack: ackMatches(closed, 2, 3) && ackMatches(reclosed, 2, 5) && firstAckCleanup && secondAckCleanup, worker_terminated: firstCycle.workers_started > 0 && firstCycle.workers_terminated === firstCycle.workers_started && metrics.workers_terminated === metrics.workers_started,
@@ -338,9 +339,10 @@ export async function startPerformance() {
     await animationFrames();
     const opened = await apply("open", map, 1);
     requireCheck(ackMatches(opened, 0, 1), "PERFORMANCE_OPEN_ACK_FAILED");
-    const select = () => [...document.querySelectorAll<HTMLSelectElement>("select")].find(value => value.parentElement?.textContent?.startsWith("Feature 선택"));
-    const uiCounts = () => [...document.querySelectorAll(".spatial-layer > p")].map(value => /^(\d+) features · (\d+) coordinates/.exec(value.textContent ?? "")).find(Boolean);
-    await waitFor(() => Number(uiCounts()?.[1]) === 1000 && select()?.options.length === 101);
+    const displayedCount = () => Number(/([\d,]+)개 표시/.exec(document.querySelector(".spatial-count")?.textContent ?? "")?.[1].replaceAll(",", ""));
+    const listTotal = () => Number(featureOptions()[0]?.getAttribute("aria-setsize"));
+    const moreButton = () => [...document.querySelectorAll<HTMLButtonElement>("button")].find(value => value.textContent === "더 보기");
+    await waitFor(() => displayedCount() === 1000 && listTotal() === 1000);
     const canvas = document.querySelector<HTMLCanvasElement>("canvas.maplibregl-canvas");
     requireCheck(canvas && canvas.width > 0 && canvas.height > 0, "PERFORMANCE_CANVAS_MISSING");
     const css = document.querySelector<HTMLLinkElement>("link[rel=stylesheet]");
@@ -348,25 +350,22 @@ export async function startPerformance() {
     for (let index = 1; index < performancePages.length; index++) {
       phase = "performance_page"; probe.phase("page");
       await animationFrames();
-      const more = [...document.querySelectorAll<HTMLButtonElement>("button")].find(value => value.textContent === "더 보기");
+      await waitFor(() => moreButton()?.disabled === false);
+      const more = moreButton();
       requireCheck(more && !more.disabled, "PERFORMANCE_PAGE_BUTTON_MISSING");
       more.click();
-      await waitFor(() => Number(uiCounts()?.[1]) === (index + 1) * 1000 && select()?.options.length === 101);
+      await waitFor(() => displayedCount() === (index + 1) * 1000 && listTotal() === (index + 1) * 1000);
       phase = "performance_render"; probe.phase("render");
       await animationFrames();
     }
     requireCheck(returnedPages.length === 10 && performanceWorker.features === 10000 && performanceWorker.coordinates === 250000, "PERFORMANCE_RENDER_COUNTS_FAILED");
-    const renderedCount = Number(uiCounts()?.[1]);
-    const renderedCoordinates = Number(uiCounts()?.[2]);
-    const pageInput = [...document.querySelectorAll<HTMLInputElement>("input")].find(value => value.parentElement?.textContent?.startsWith("Feature 목록 페이지"));
-    requireCheck(pageInput, "PERFORMANCE_FEATURE_PAGE_INPUT_MISSING");
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(pageInput, "100");
-    pageInput.dispatchEvent(new Event("input", { bubbles: true }));
-    await waitFor(() => select()?.options.item(100)?.value === "v1-query:0:9999");
-    const lastFeature = select()!.options.item(100)!.value;
-    const listedCount = select()!.options.length - 1;
-    const more = [...document.querySelectorAll<HTMLButtonElement>("button")].find(value => value.textContent === "더 보기");
-    requireCheck(more?.disabled, "PERFORMANCE_FINAL_PAGE_NOT_REACHED");
+    const renderedCount = displayedCount();
+    const finalListTotal = listTotal();
+    featureList()?.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }));
+    await waitFor(() => featureOptions().at(-1)?.dataset.featureId === "v1-query:0:9999");
+    const lastFeature = featureOptions().at(-1)?.dataset.featureId;
+    const listedCount = featureOptions().length;
+    requireCheck(!moreButton(), "PERFORMANCE_FINAL_PAGE_NOT_REACHED");
     phase = "performance_viewport"; probe.phase("viewport");
     await animationFrames();
     const beforeViewportDraws = metrics.gl_draws;
@@ -389,7 +388,7 @@ export async function startPerformance() {
     const resources = performance.getEntriesByType("resource") as PerformanceResourceTiming[];
     const noExternal = metrics.external_attempts === 0 && resources.every(resource => !/^https?:/.test(resource.name) || new URL(resource.name).origin === ownOrigin);
     evidence = { ...evidence, returned_pages: structuredClone(returnedPages), worker_feature_count: performanceWorker.features, worker_coordinate_count: performanceWorker.coordinates,
-      rendered_feature_count: renderedCount, rendered_coordinate_count: renderedCoordinates, listed_feature_count: listedCount, last_feature_id: lastFeature, open_ack: opened, viewport_ack: viewport, close_ack: closed, viewport_interaction: "explicit_map_apply", metrics: { ...measuredMetrics(), viewport_gl_draws: closeDraws - beforeViewportDraws }, timing,
+      rendered_feature_count: renderedCount, list_total: finalListTotal, listed_feature_count: listedCount, last_feature_id: lastFeature, open_ack: opened, viewport_ack: viewport, close_ack: closed, viewport_interaction: "explicit_map_apply", metrics: { ...measuredMetrics(), viewport_gl_draws: closeDraws - beforeViewportDraws }, timing,
       cleanup: { worker_baseline: metrics.workers_terminated === metrics.workers_started, global_listener_baseline: afterListeners === baselineListeners, global_listeners_before: baselineListeners, global_listeners_after: afterListeners,
         assets_baseline: metrics.assets_disposed === metrics.assets_created, css_baseline: document.querySelectorAll("link[rel=stylesheet]").length === baselineDom.css, canvas_baseline: document.querySelectorAll("canvas.maplibregl-canvas").length === baselineDom.canvas,
         modal_baseline: document.querySelectorAll("[role=dialog]").length === baselineDom.modal, root_shutdown: root.childElementCount === 0, unsubscribed: metrics.unsubscribed === baselineMetrics.unsubscribed + 1, ack_cleanup_complete: ackCleanup },

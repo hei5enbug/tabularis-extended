@@ -1,4 +1,4 @@
-import {beforeEach, describe, it, expect, vi} from 'vitest';
+import {afterEach, beforeEach, describe, it, expect, vi} from 'vitest';
 import {render, act, waitFor} from '@testing-library/react';
 import {useContext} from 'react';
 import {PluginSlotProvider} from '@/contexts/PluginSlotProvider';
@@ -6,6 +6,7 @@ import {PluginSlotContext} from '@/contexts/PluginSlotContext';
 import {SettingsContext, DEFAULT_SETTINGS} from '@/contexts/SettingsContext';
 import type {PluginSlotRegistryType} from '@/contexts/PluginSlotContext';
 import type {SlotContribution, SlotComponentProps} from '@/types/pluginSlots';
+import {runBlobScripts} from '../support/blobScripts';
 
 const clientMock = vi.hoisted(() => ({
     call: vi.fn(),
@@ -47,10 +48,13 @@ const renderWithSettings = (ui: React.ReactNode, value = settingsValue) =>
     render(<SettingsContext.Provider value={value}>{ui}</SettingsContext.Provider>);
 
 describe('PluginSlotProvider', () => {
+    let stopScripts: () => void;
     beforeEach(() => {
         vi.clearAllMocks();
         driverMock.installedPlugins = [];
+        stopScripts = runBlobScripts();
     });
+    afterEach(() => stopScripts());
     it('loads installed extensions when the enabled preference is absent', async () => {
         driverMock.installedPlugins = [{id: 'example-plugin'}];
         clientMock.call.mockResolvedValue({

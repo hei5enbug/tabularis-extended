@@ -3147,6 +3147,8 @@
       "showRow": "Ipakita ang row {{row}} sa grid",
       "moreRows": "at {{count}} pang row",
       "emptyNoRowsTitle": "Walang row na ipo-plot",
+      "emptySpatialTitle": "May spatial column ang resultang ito",
+      "emptySpatialHint": "Makikita ang mga hugis nito sa spatial na mapa ng Spatial plugin.",
       "emptyNoColumnsTitle": "Walang column ng latitude at longitude",
       "emptyNoColumnsHint": "Kailangan ng mapa ng dalawang numeric na column: isa para sa latitude at isa para sa longitude.",
       "emptyMaskedTitle": "Naka-mask ang mga column ng coordinate",

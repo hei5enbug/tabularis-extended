@@ -1,9 +1,10 @@
 import { vi } from "vitest";
 import type { PluginMapApplyRequest, PluginMapApplyAck, ServiceRequest, ServiceResponse, ServiceCapabilities, UsePluginServiceReturn } from "@tabularis/plugin-api";
-import { WORLD, DEFAULT_STYLE, object, type FeaturePage, type LayerSource, type MapState } from "../src/models";
+import { WORLD, object, type FeaturePage, type LayerSource, type MapState, type Style } from "../src/models";
+import { layerStyle } from "../src/palette";
 
 export const rawWrapper = { kind: "spatial", native_type: "geometry", srid: 4326, dimensions: "XYZM", encoding: "ewkb-base64", value: "AQEA-original+/==", is_empty: false };
-export const mapFixture: MapState = { map_id: "fixture-map", name: "시험 지도", version: 1, viewport: { ...WORLD }, basemap: null, layers: [{ layer_id: "fixture-layer", connection_id: "inactive-connection", source: { kind: "query_result", result_id: "original-snapshot", result_set_index: 2, column_index: 4, skip_invalid: false, longitude_mode: "preserve" }, visible: true, style: DEFAULT_STYLE, generation: 0, result_references: [{ result_id: "original-snapshot", result_set_index: 2 }] }], selected_feature_refs: [] };
+export const mapFixture: MapState = { map_id: "fixture-map", name: "시험 지도", version: 1, viewport: { ...WORLD }, basemap: null, layers: [{ layer_id: "fixture-layer", connection_id: "inactive-connection", source: { kind: "query_result", result_id: "original-snapshot", result_set_index: 2, column_index: 4, skip_invalid: false, longitude_mode: "preserve" }, visible: true, style: layerStyle(0), generation: 0, result_references: [{ result_id: "original-snapshot", result_set_index: 2 }] }], selected_feature_refs: [] };
 export const pageFixture: FeaturePage = {
   features: [{ type: "Feature", id: "original-snapshot:2:19", geometry: { type: "Point", coordinates: [179, 89] }, properties: { label: "<img src=x onerror=alert(1)>", g: rawWrapper } }],
   row_references: [{ feature_id: "original-snapshot:2:19", identity: null, snapshot_id: "original-snapshot", row_ordinal: 19 }],
@@ -26,6 +27,9 @@ export const harness = {
   unsubscribe: vi.fn(),
   closeModal: vi.fn(),
   openModal: vi.fn(),
+  settings: {} as Record<string, unknown>,
+  openUrl: vi.fn(async () => {}),
+  copyText: vi.fn(async () => {}),
   toast: { showInfo: vi.fn(async () => {}), showError: vi.fn(async () => {}), showWarning: vi.fn(async () => {}) },
   assets: { resolve: vi.fn(async (path: string) => ({ url: `blob:fixture-${path}`, dispose: vi.fn() })) },
   service: {} as UsePluginServiceReturn,
@@ -54,13 +58,13 @@ harness.service = {
       case "map.create": harness.map = { ...structuredClone(mapFixture), map_id: "created-map", version: 0, name: String(input.name), layers: [] }; break;
       case "map.layer.add": {
         const source = structuredClone(input.source) as LayerSource;
-        harness.map.layers.push({ layer_id: `added-${harness.map.layers.length}`, connection_id: request.connection_id!, source, visible: true, style: structuredClone(input.style) as typeof DEFAULT_STYLE, generation: 0, result_references: source.kind === "query_result" ? [{ result_id: source.result_id, result_set_index: source.result_set_index }] : [] });
+        harness.map.layers.push({ layer_id: `added-${harness.map.layers.length}`, connection_id: request.connection_id!, source, visible: true, style: structuredClone(input.style) as Style, generation: 0, result_references: source.kind === "query_result" ? [{ result_id: source.result_id, result_set_index: source.result_set_index }] : [] });
         harness.map.version++; break;
       }
       case "map.layer.update": {
         const layer = harness.map.layers.find(layer => layer.layer_id === input.layer_id)!;
         if (typeof input.visible === "boolean") layer.visible = input.visible;
-        if (input.style) layer.style = input.style as typeof DEFAULT_STYLE;
+        if (input.style) layer.style = input.style as Style;
         layer.generation++; harness.map.version++; break;
       }
       case "map.layer.remove": harness.map.layers = harness.map.layers.filter(layer => layer.layer_id !== input.layer_id); harness.map.version++; break;
@@ -82,6 +86,20 @@ harness.service = {
     return response(request, data);
   }),
 };
+export function pluginApi() {
+  return {
+    usePluginService: () => harness.service, usePluginAssets: () => harness.assets,
+    usePluginModal: () => ({ openModal: harness.openModal, closeModal: harness.closeModal }),
+    usePluginTheme: () => ({ colors: null, isDark: true, themeId: "fixture", themeName: "fixture" }),
+    usePluginToast: () => harness.toast, usePluginTranslation: () => translate,
+    usePluginSetting: () => pluginSetting, openUrl: harness.openUrl, copyText: harness.copyText,
+  };
+}
+const translate = (_key: string, options: { defaultValue: string }) => options.defaultValue;
+const pluginSetting = {
+  getSetting: (key: string, fallback: unknown) => harness.settings[key] ?? fallback,
+  setSetting: async (key: string, value: unknown) => { harness.settings = { ...harness.settings, [key]: value }; },
+};
 const defaults = { call: vi.mocked(harness.service.call).getMockImplementation()!, subscribe: vi.mocked(harness.service.subscribeMap).getMockImplementation()!, assets: harness.assets.resolve.getMockImplementation()! };
 export function resetHarness(): void {
   vi.clearAllMocks();
@@ -91,6 +109,7 @@ export function resetHarness(): void {
   harness.handler = null;
   harness.failNext = null;
   harness.openGuiApplied = true;
+  harness.settings = {};
   vi.mocked(harness.service.capabilities).mockReset().mockResolvedValue(capabilities);
   vi.mocked(harness.service.call).mockReset().mockImplementation(defaults.call);
   vi.mocked(harness.service.saveArtifact).mockReset().mockResolvedValue(true);

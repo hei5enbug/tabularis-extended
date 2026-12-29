@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { LayerDataStore } from "../src/data";
-import { LAYER_LIMIT, WORLD, type FeaturePage } from "../src/models";
+import { LAYER_LIMIT, WORLD, type FeaturePage, type LayerState } from "../src/models";
 import { harness, mapFixture, pageFixture, resetHarness, response } from "./fixtures";
 
 beforeEach(resetHarness);
@@ -21,6 +21,17 @@ function nextPage(index: number, size: number): FeaturePage {
   page.page = { next_token: `public-${index + 1}`, has_more: true, resume_mode: "native" };
   if (index > 0) page.limits = { truncated: true, reasons: ["SKIPPED_FEATURES"] };
   return page;
+}
+
+type TableLayer = LayerState & { source: Extract<LayerState["source"], { kind: "table" }> };
+function tableLayer(): { store: LayerDataStore; layer: TableLayer } {
+  const layer: TableLayer = { ...structuredClone(mapFixture.layers[0]), source: { kind: "table", table: { database: null, schema: "public", table: "ports" }, column: "loc", viewport: { ...WORLD } } };
+  const store = new LayerDataStore(harness.service);
+  store.mark([layer]);
+  return { store, layer };
+}
+function moveTo(layer: TableLayer, west = 10): TableLayer {
+  return { ...layer, generation: layer.generation + 1, source: { ...layer.source, viewport: { west, east: west + 10, south: -5, north: 5, world: false } } };
 }
 
 describe("불변 snapshot과 table viewport", () => {
@@ -187,5 +198,38 @@ describe("불변 snapshot과 table viewport", () => {
     // then
     await expect(actual).rejects.toMatchObject({ code: "UNSUPPORTED_OPERATION" });
     expect(harness.requests).toHaveLength(1);
+  });
+
+  it("전체를 이미 받은 테이블은 지도를 움직여도 다시 조회하지 않는다", async () => {
+    // given
+    const { store, layer } = tableLayer();
+    await store.load(layer, new AbortController().signal);
+    const moved = moveTo(layer);
+    store.mark([moved]);
+    // when
+    const actual = await store.load(moved, new AbortController().signal);
+    // then
+    expect(harness.requests).toHaveLength(1);
+    expect(actual.page.features).toHaveLength(1);
+    expect(actual.loadedSource).toMatchObject({ viewport: WORLD });
+  });
+
+  it("범위 조회를 지원하지 않는 geography는 지도를 움직여도 받은 데이터를 유지한다", async () => {
+    // given
+    harness.page.page = { next_token: "more", has_more: true, resume_mode: "native" };
+    const { store, layer } = tableLayer();
+    await store.load(layer, new AbortController().signal);
+    const moved = moveTo(layer);
+    store.mark([moved]);
+    harness.failNext = "UNSUPPORTED_OPERATION";
+    // when
+    const actual = await store.load(moved, new AbortController().signal);
+    const again = moveTo(moved, 30);
+    store.mark([again]);
+    const next = await store.load(again, new AbortController().signal);
+    // then
+    expect(actual.page.features).toHaveLength(1);
+    expect(next.page.features).toHaveLength(1);
+    expect(harness.requests).toHaveLength(2);
   });
 });

@@ -3087,6 +3087,8 @@
       "showRow": "그리드에서 {{row}}번 행 보기",
       "moreRows": "외 {{count}}개 행",
       "emptyNoRowsTitle": "표시할 행이 없습니다",
+      "emptySpatialTitle": "공간 열이 있는 결과입니다",
+      "emptySpatialHint": "도형은 Spatial 플러그인의 공간 지도에서 볼 수 있습니다.",
       "emptyNoColumnsTitle": "위도와 경도 열이 없습니다",
       "emptyNoColumnsHint": "지도에는 숫자 열 두 개가 필요합니다. 위도용과 경도용입니다.",
       "emptyMaskedTitle": "좌표 열이 마스킹되어 있습니다",

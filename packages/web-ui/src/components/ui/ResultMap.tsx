@@ -5,8 +5,10 @@ import clsx from 'clsx';
 import {Download, Expand, MapPin, Minus, Plus} from 'lucide-react';
 import {ResultMapExportModal} from '@/components/modals/ResultMapExportModal';
 import {Select} from '@/components/ui/Select';
+import {SlotAnchor} from '@/components/ui/SlotAnchor';
 import {useMaskedColumns} from '@/hooks/useMaskedColumns';
 import {useTheme} from '@/hooks/useTheme';
+import {isSpatialValue} from '@/utils/geometry';
 import {getChartColumnLabels} from '@/utils/resultChart';
 import {
     MAX_MAP_ROWS,
@@ -34,6 +36,7 @@ import {
     type MapStep,
     type MapView,
 } from '@/utils/resultMap';
+import {snapshotSlotContext} from '@/utils/serviceQuery';
 import {WORLD_LAND_PATH} from '@/utils/worldLand';
 import type {QueryResult} from '@/types/editor';
 
@@ -335,7 +338,14 @@ export function ResultMap({
     const maskedCoordinate = result.columns.some(
         (name, index) => masked.has(index) && isCoordinateName(name),
     );
+    const offersSpatialMap = !effective && result.rows.some((row) => row.some(isSpatialValue));
     const emptyState = (() => {
+        if (offersSpatialMap) {
+            return {
+                title: 'editor.resultMap.emptySpatialTitle',
+                hint: 'editor.resultMap.emptySpatialHint',
+            };
+        }
         if (candidates.length < 2) {
             return maskedCoordinate
                 ? {
@@ -442,6 +452,19 @@ export function ResultMap({
 
             {emptyState ? (
                 <MapMessage title={t(emptyState.title)} hint={t(emptyState.hint)}>
+                    {offersSpatialMap && (
+                        <SlotAnchor
+                            name="data-grid.toolbar.actions"
+                            context={{
+                                ...snapshotSlotContext(result.service),
+                                connectionId: result.service?.connectionId ?? connectionId ?? null,
+                                driver: result.service?.driverId ?? null,
+                                tableName: null,
+                                schema: null,
+                            }}
+                            className="flex justify-center"
+                        />
+                    )}
                     {onShowGrid && (
                         <button
                             type="button"

@@ -569,6 +569,37 @@ describe('DataGrid type to edit the selection (#1692)', () => {
         expect(screen.getAllByRole('checkbox', {name: 'active'}).length).toBe(checkboxes);
     });
 
+    it('leaves a PostGIS cell untouched when its editor closes without a change', async () => {
+        const onPendingChange = vi.fn();
+        const point = {
+            kind: 'spatial',
+            native_type: 'geometry',
+            srid: 4326,
+            dimensions: 'XY',
+            encoding: 'ewkb-base64',
+            value: 'AQEAACDmEAAAKVyPwvW+X0D2KFyPwsVCQA==',
+            is_empty: false,
+        };
+        const {cell} = renderGrid({
+            onPendingChange,
+            columns: ['id', 'geom'],
+            data: [[1, point]],
+            columnMetadata: [
+                {name: 'id', data_type: 'integer', is_pk: true, is_nullable: false},
+                {name: 'geom', data_type: 'geometry(Point,4326)', is_pk: false, is_nullable: true},
+            ] as ComponentProps<typeof DataGrid>['columnMetadata'],
+        });
+        expect(cell(0, 1)).toHaveTextContent('POINT(126.98375 37.545)');
+
+        fireEvent.doubleClick(cell(0, 1));
+        const input = cell(0, 1).querySelector('input, textarea') as HTMLInputElement;
+        expect(input.value).toBe('POINT(126.98375 37.545)');
+        fireEvent.keyDown(input, {key: 'Enter'});
+
+        await waitFor(() => expect(onPendingChange).toHaveBeenCalled());
+        expect(onPendingChange).toHaveBeenLastCalledWith({id: 1}, 'geom', undefined);
+    });
+
     it('selects the value of a cell opened with a double click', () => {
         const {cell, bulkEditor} = renderGrid();
 

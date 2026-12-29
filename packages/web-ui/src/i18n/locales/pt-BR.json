@@ -3181,6 +3181,8 @@
       "showRow": "Mostrar a linha {{row}} na grade",
       "moreRows": "e mais {{count}} linhas",
       "emptyNoRowsTitle": "Nenhuma linha para plotar",
+      "emptySpatialTitle": "Este resultado tem uma coluna espacial",
+      "emptySpatialHint": "As formas podem ser vistas no mapa espacial do plugin Spatial.",
       "emptyNoColumnsTitle": "Nenhuma coluna de latitude e longitude",
       "emptyNoColumnsHint": "O mapa precisa de duas colunas numéricas: uma para latitude e outra para longitude.",
       "emptyMaskedTitle": "As colunas de coordenadas estão mascaradas",

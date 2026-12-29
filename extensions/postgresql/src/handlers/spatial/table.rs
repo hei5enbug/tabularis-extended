@@ -3,7 +3,7 @@ use futures_util::{pin_mut, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
@@ -12,6 +12,7 @@ use tokio_postgres::{Client, Row};
 use super::{
     catalog::{self, Catalog, TableCatalog},
     ewkb::SpatialValue,
+    projection::{project_batch, Projection},
     sql,
     transform::{self, LongitudeMode},
     types::{positions, FeatureLimits, RowIdentity, TableRef, Viewport},
@@ -229,23 +230,45 @@ fn identity(properties: &Map<String, Value>, catalog: &TableCatalog) -> Option<R
     })
 }
 
+const PROJECTION_BATCH: usize = 128;
+
+fn spatial_value(
+    properties: &Map<String, Value>,
+    column: &str,
+) -> Result<Option<SpatialValue>, SpatialError> {
+    serde_json::from_value(properties.get(column).cloned().unwrap_or(Value::Null))
+        .map_err(|_| SpatialError::unsupported("Column is not a spatial scalar"))
+}
+
+async fn project_rows(
+    client: &Client,
+    catalog: &Catalog,
+    input: &TableInput,
+    rows: &[Map<String, Value>],
+) -> Result<VecDeque<Option<Projection>>, SpatialError> {
+    let values: Vec<_> = rows
+        .iter()
+        .take(PROJECTION_BATCH)
+        .map(|row| spatial_value(row, &input.column).ok().flatten())
+        .collect();
+    let borrowed: Vec<_> = values.iter().map(Option::as_ref).collect();
+    project_batch(client, catalog, &borrowed, input.source_srid)
+        .await
+        .map(VecDeque::from)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn make_feature(
     client: &Client,
     catalog: &Catalog,
     input: &TableInput,
+    projection: Option<Projection>,
     properties: Map<String, Value>,
     identity: Option<RowIdentity>,
     snapshot: &str,
     ordinal: usize,
 ) -> Result<Feature, SpatialError> {
-    let wrapper: Option<SpatialValue> = serde_json::from_value(
-        properties
-            .get(&input.column)
-            .cloned()
-            .unwrap_or(Value::Null),
-    )
-    .map_err(|_| SpatialError::unsupported("Column is not a spatial scalar"))?;
-    let geometry = match wrapper {
+    let geometry = match spatial_value(&properties, &input.column)? {
         None => Value::Null,
         Some(wrapper) => {
             transform::transform_one(
@@ -254,6 +277,7 @@ async fn make_feature(
                 &wrapper,
                 input.source_srid,
                 input.longitude_mode,
+                projection,
             )
             .await?
         }
@@ -581,7 +605,13 @@ pub async fn query_table(
     if table.primary_key.is_empty() && raw_limit {
         truncated = true;
     }
-    for (raw_ordinal, properties) in rows.into_iter().enumerate() {
+    let mut projections = VecDeque::new();
+    for raw_ordinal in 0..rows.len() {
+        if projections.is_empty() {
+            projections = project_rows(client, catalog, input, &rows[raw_ordinal..]).await?;
+        }
+        let projection = projections.pop_front().flatten();
+        let properties = std::mem::take(&mut rows[raw_ordinal]);
         let row_identity = identity(&properties, &table);
         if row_identity.as_ref().is_some_and(|identity| {
             identity
@@ -610,6 +640,7 @@ pub async fn query_table(
             client,
             catalog,
             input,
+            projection,
             properties,
             row_identity.clone(),
             &snapshot,

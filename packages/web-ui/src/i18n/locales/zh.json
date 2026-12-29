@@ -3080,6 +3080,8 @@
       "showRow": "在表格中显示第 {{row}} 行",
       "moreRows": "另有 {{count}} 行",
       "emptyNoRowsTitle": "没有可绘制的行",
+      "emptySpatialTitle": "此结果包含空间列",
+      "emptySpatialHint": "可在 Spatial 插件的空间地图中查看图形。",
       "emptyNoColumnsTitle": "没有纬度和经度列",
       "emptyNoColumnsHint": "地图需要两个数值列：一个是纬度，一个是经度。",
       "emptyMaskedTitle": "坐标列已被遮罩",

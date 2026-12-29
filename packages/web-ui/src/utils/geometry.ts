@@ -16,6 +16,36 @@ export function isWkbHexString(value: unknown): boolean {
     return /^0[xX][0-9A-Fa-f]+$/.test(value);
 }
 
+export interface SpatialValue {
+    kind: 'spatial';
+    native_type: string;
+    srid: number | null;
+    encoding: 'ewkb-base64';
+    value: string;
+    is_empty: boolean;
+}
+
+/** Whether a cell holds the EWKB object the PostgreSQL Plus driver returns for PostGIS columns. */
+export function isSpatialValue(value: unknown): value is SpatialValue {
+    if (typeof value !== 'object' || value === null) return false;
+    const candidate = value as Partial<SpatialValue>;
+    return (
+        candidate.kind === 'spatial' &&
+        candidate.encoding === 'ewkb-base64' &&
+        typeof candidate.value === 'string'
+    );
+}
+
+function spatialValueToWkt(value: SpatialValue): string {
+    try {
+        const wkt = Geometry.parse(BufferImpl.from(value.value, 'base64')).toWkt();
+        return value.is_empty ? wkt.replace(/\s*\([\s\S]*$/, ' EMPTY') : wkt;
+    } catch {
+        const srid = value.srid ? ` (SRID ${value.srid})` : '';
+        return `${value.native_type}${srid}`;
+    }
+}
+
 /**
  * Checks if a data type is a geometric type
  * Supports MySQL, PostgreSQL/PostGIS geometric types
@@ -87,6 +117,8 @@ export function formatGeometricValue(value: unknown): string {
         return 'NULL';
     }
 
+    if (isSpatialValue(value)) return spatialValueToWkt(value);
+
     const stringValue = String(value);
 
     // If it's already in WKT format (contains geometric type names), return as-is
@@ -109,4 +141,9 @@ export function formatGeometricValue(value: unknown): string {
 
     // For other formats, return as-is
     return stringValue;
+}
+
+/** Whether an edited geometry cell still holds the text its original value was shown as. */
+export function isUnchangedGeometry(edited: unknown, original: unknown): boolean {
+    return isSpatialValue(original) && edited === formatGeometricValue(original);
 }

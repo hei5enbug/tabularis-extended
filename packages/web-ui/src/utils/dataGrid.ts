@@ -3,7 +3,7 @@
  * Extracted for testability
  */
 
-import {formatGeometricValue, isGeometricType} from './geometry';
+import {formatGeometricValue, isGeometricType, isSpatialValue} from './geometry';
 import {formatBlobValue, isBlobColumn, isBlobWireFormat} from './blob';
 import {isJsonColumn} from './json';
 import type {ResultCommands} from '@/types/commands';
@@ -494,7 +494,7 @@ export function formatCellValue(
     characterMaximumLength?: number,
 ): string {
     // Handle geometric types first (before null check to preserve geometric NULL handling)
-    if (columnType && isGeometricType(columnType)) {
+    if ((columnType && isGeometricType(columnType)) || isSpatialValue(value)) {
         return formatGeometricValue(value);
     }
 

@@ -1,24 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ServiceRequest, ServiceResponse } from "@tabularis/plugin-api";
-import { HostFixture, openFixture, applyThroughHost } from "./host";
+import { MapToolbar } from "../src/MapToolbar";
+import { HostFixture, loadFixtureCss, openFixture, applyThroughHost } from "./host";
 import { FakeMap } from "./fake-map";
 import { applyRequest, harness, mapFixture, pageFixture, resetHarness, response } from "./fixtures";
 import { validateRequest } from "./schema";
-import { WORLD, object } from "../src/models";
+import { WORLD, object, type MapState } from "../src/models";
 
-vi.mock("maplibre-gl", async () => ({ Map: (await import("./fake-map")).FakeMap, setWorkerUrl: vi.fn() }));
-vi.mock("@tabularis/plugin-api", async () => {
-  const { harness } = await import("./fixtures");
-  return {
-    usePluginService: () => harness.service, usePluginAssets: () => harness.assets,
-    usePluginModal: () => ({ openModal: harness.openModal, closeModal: harness.closeModal }),
-    usePluginTheme: () => ({ colors: null, isDark: true, themeId: "fixture", themeName: "fixture" }),
-    usePluginToast: () => harness.toast, usePluginTranslation: () => (_key: string, options: { defaultValue: string }) => options.defaultValue,
-  };
-});
+vi.mock("maplibre-gl", async () => (await import("./fake-map")).mapLibreMock());
+vi.mock("@tabularis/plugin-api", async () => (await import("./fixtures")).pluginApi());
 beforeEach(() => { resetHarness(); FakeMap.reset(); });
-afterEach(() => { cleanup(); vi.useRealTimers(); document.head.querySelectorAll("link[rel=stylesheet]").forEach(link => link.remove()); });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.unstubAllGlobals(); document.head.querySelectorAll("link[rel=stylesheet]").forEach(link => link.remove()); });
 
 const exportMetadata = { artifact_id: "fixture-artifact", bytes: 417, count: 1, checksum: "sha256:fixture", truncated: false };
 function deferred<T>() {
@@ -34,8 +27,22 @@ function mockExport(reply: (request: ServiceRequest) => ServiceResponse | Promis
     return reply(request);
   });
 }
+const LAYER_EXPORT = /GeoJSON 내보내기$/;
+const exportButton = () => screen.getByRole<HTMLButtonElement>("button", { name: LAYER_EXPORT });
+const click = (name: string) => act(async () => { fireEvent.click(screen.getByRole("button", { name })); });
+const details = () => screen.getByRole("region", { name: "선택한 항목" });
 async function clickExport(): Promise<void> {
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "GeoJSON export" })); });
+  await act(async () => { fireEvent.click(exportButton()); });
+}
+function withExternalBasemap(style_url: string, attribution = "fixture"): MapState {
+  harness.map = { ...structuredClone(mapFixture), basemap: { style_url, attribution } };
+  return harness.map;
+}
+function stubExternalStyle() {
+  const style = { version: 8, sources: { roads: { type: "vector", tiles: ["https://tiles.example/{z}/{x}/{y}.pbf"] } }, layers: [{ id: "road", type: "line", source: "roads", "source-layer": "road" }] };
+  const request = vi.fn(async () => new Response(JSON.stringify(style)));
+  vi.stubGlobal("fetch", request);
+  return request;
 }
 async function unmountBeforeReply(view: ReturnType<typeof render>, reply: () => void): Promise<void> {
   await clickExport();
@@ -43,7 +50,7 @@ async function unmountBeforeReply(view: ReturnType<typeof render>, reply: () => 
   await act(async () => { reply(); });
 }
 async function duplicateExportScenario(complete: () => void) {
-  const buttons = screen.getAllByRole<HTMLButtonElement>("button", { name: "GeoJSON export" });
+  const buttons = screen.getAllByRole<HTMLButtonElement>("button", { name: LAYER_EXPORT });
   await act(async () => { fireEvent.click(buttons[0]); fireEvent.click(buttons[1]); fireEvent.click(buttons[0]); });
   const disabledWhileSaving = buttons.map(button => button.disabled);
   const exportsWhileSaving = harness.requests.filter(request => request.operation === "spatial.export").length;
@@ -116,12 +123,14 @@ describe("host modal과 common operations mock 검증", () => {
   it("불러오기는_map_get과_common_map_open만_사용한다", async () => {
     // given
     await openFixture();
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "저장된 지도 목록" })); });
-    fireEvent.change(screen.getByLabelText("불러올 지도"), { target: { value: mapFixture.map_id } });
+    const fallback = vi.mocked(harness.service.call).getMockImplementation()!;
+    vi.mocked(harness.service.call).mockImplementation(async request => request.operation === "map.list" ? response(request, { maps: [harness.map, { ...harness.map, map_id: "other-map", name: "다른 지도 시험" }] }) : fallback(request));
+    await click("다른 지도");
     // when
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "불러오기" })); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /^다른 지도 시험/ })); });
     // then
-    expect(harness.requests.slice(-2).map(request => request.operation)).toEqual(["map.get","map.open"]);
+    expect(harness.requests.filter(request => ["map.get","map.open"].includes(request.operation)).map(request => request.operation)).toEqual(["map.get","map.open"]);
+    expect(harness.requests.find(request => request.operation === "map.get")?.map_id).toBe("other-map");
     expect(harness.requests.find(request => request.operation === "map.open")?.input).toEqual({ gui_instance_id: "fixture-gui" });
   });
 
@@ -129,7 +138,7 @@ describe("host modal과 common operations mock 검증", () => {
     // given
     await openFixture();
     // when
-    await act(async () => { fireEvent.click(screen.getByLabelText("표시")); });
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "쿼리 결과 지도에 표시" })); });
     // then
     expect(harness.requests.find(request => request.operation === "map.layer.update")?.input).toMatchObject({ layer_id: "fixture-layer", visible: false });
     expect(harness.map.layers[0].generation).toBe(1);
@@ -139,40 +148,40 @@ describe("host modal과 common operations mock 검증", () => {
   it("점_선_면_style은_범위값을_common_layer_update로_보낸다", async () => {
     // given
     await openFixture();
-    fireEvent.change(screen.getByLabelText("점 반경"), { target: { value: "40" } });
-    fireEvent.change(screen.getByLabelText("선 굵기"), { target: { value: "20" } });
+    await click("쿼리 결과 스타일");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    fireEvent.change(screen.getByLabelText("점 크기"), { target: { value: "39" } });
+    fireEvent.change(screen.getByLabelText("점 크기"), { target: { value: "40" } });
     // when
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "스타일 적용" })); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
     // then
-    expect(harness.requests.find(request => request.operation === "map.layer.update")?.input).toMatchObject({ style: { point: { radius: 40 }, line: { width: 20 }, polygon: { color: "#3b82f6" } } });
+    expect(harness.requests.find(request => request.operation === "map.layer.update")?.input).toMatchObject({ style: { point: { radius: 40 }, line: { width: 3 }, polygon: { color: "#ff5a36" } } });
+    expect(harness.requests.filter(request => request.operation === "map.layer.update")).toHaveLength(1);
     expect(harness.requests.every(request => validateRequest(request).valid)).toBe(true);
   });
 
   it("속성_selection은_returned_detail_cache를_사용하고_XSS를_실행하지_않는다", async () => {
     // given
     await openFixture();
-    const selection = screen.getByLabelText("Feature 선택");
     // when
-    await act(async () => { fireEvent.change(selection, { target: { value: pageFixture.features[0].id } }); });
+    await act(async () => { fireEvent.click(screen.getByRole("option")); });
     // then
     expect(harness.requests.find(request => request.operation === "spatial.feature")?.input).toEqual({ result_id: "display-cache", feature_id: pageFixture.features[0].id });
     expect(harness.requests.find(request => request.operation === "map.selection.set")?.input).toEqual({ feature_refs: [{ layer_id: "fixture-layer", feature_id: pageFixture.features[0].id }] });
     expect(document.querySelector("img")).toBeNull();
-    expect(screen.getByLabelText("원본 속성").textContent).toContain("<img src=x onerror=alert(1)>");
-    expect(screen.getByLabelText("원본 속성").textContent).toContain("AQEA-original+/==");
+    expect(details().textContent).toContain("<img src=x onerror=alert(1)>");
+    expect(details().textContent).toContain("AQEA-original+/==");
   });
 
-  it("GeoJSON 내보내기는 명시한 연결의 artifact를 저장하고 메타데이터를 유지한다", async () => {
+  it("GeoJSON 내보내기는 명시한 연결의 artifact를 저장한다", async () => {
     // given
     await openFixture();
     // when
     await clickExport();
     // then
-    expect(harness.requests.find(request => request.operation === "spatial.export")?.input).toMatchObject({ format: "geojson", filename: "spatial-layer.geojson", source: mapFixture.layers[0].source });
+    expect(harness.requests.find(request => request.operation === "spatial.export")?.input).toMatchObject({ format: "geojson", filename: "query-result.geojson", source: mapFixture.layers[0].source });
     expect(harness.requests.find(request => request.operation === "spatial.export")).toMatchObject({ connection_id: "inactive-connection", deadline_ms: 30000 });
     expect(harness.service.saveArtifact).toHaveBeenCalledExactlyOnceWith("fixture-artifact");
-    expect(screen.getByLabelText("원본 속성").textContent).toContain("fixture-artifact");
-    expect(screen.getByLabelText("원본 속성").textContent).toContain("sha256:fixture");
     expect(screen.getByText("GeoJSON 파일을 저장했습니다.")).not.toBeNull();
     expect(document.querySelector("a[download]")).toBeNull();
   });
@@ -180,13 +189,12 @@ describe("host modal과 common operations mock 검증", () => {
   it("일부 데이터만 내보낸 파일은 저장 완료와 제한 사유를 함께 알린다", async () => {
     // given
     await openFixture();
-    mockExport(request => ({ ...response(request, { ...exportMetadata, truncated: true }), limits: { truncated: true, reasons: ["bytes", "rows"] } }));
+    mockExport(request => ({ ...response(request, { ...exportMetadata, truncated: true }), limits: { truncated: true, reasons: ["EXPORT_BYTE_LIMIT", "EXPORT_FEATURE_LIMIT"] } }));
     // when
     await clickExport();
     // then
     expect(harness.service.saveArtifact).toHaveBeenCalledExactlyOnceWith("fixture-artifact");
-    expect(screen.getByText("GeoJSON 파일을 저장했습니다. 일부 데이터만 포함되어 있습니다. (bytes, rows)")).not.toBeNull();
-    expect(screen.getByLabelText("원본 속성").textContent).toContain('"truncated": true');
+    expect(screen.getByText("GeoJSON 파일을 저장했습니다. 일부 데이터만 들어 있습니다. 내보낼 수 있는 파일 크기를 넘었습니다. 내보낼 수 있는 행 수를 넘었습니다.")).not.toBeNull();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -202,8 +210,7 @@ describe("host modal과 common operations mock 검증", () => {
     expect(harness.toast.showError).not.toHaveBeenCalled();
     expect(harness.requests.filter(request => request.operation === "spatial.export")).toHaveLength(1);
     expect(harness.service.saveArtifact).toHaveBeenCalledTimes(1);
-    expect((screen.getByRole("button", { name: "GeoJSON export" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByLabelText("원본 속성").textContent).toContain("fixture-artifact");
+    expect(exportButton().disabled).toBe(false);
     expect(harness.requests.some(request => request.operation === "result.release" || request.operation === "result.get")).toBe(false);
   });
 
@@ -226,10 +233,9 @@ describe("host modal과 common operations mock 검증", () => {
     await clickExport();
     // then
     expect(harness.service.saveArtifact).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert").textContent).toContain("INVALID_ARGUMENT");
-    expect(harness.toast.showError).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert").getAttribute("title")).toBe("INVALID_ARGUMENT");
     expect(harness.requests.filter(request => request.operation === "spatial.export")).toHaveLength(1);
-    expect((screen.getByRole("button", { name: "GeoJSON export" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(exportButton().disabled).toBe(false);
     expect(document.querySelector("a[download]")).toBeNull();
   });
 
@@ -254,12 +260,10 @@ describe("host modal과 common operations mock 검증", () => {
     await clickExport();
     // then
     expect(screen.getByRole("alert").textContent).toBe("저장 fixture 오류");
-    expect(harness.toast.showError).toHaveBeenCalledExactlyOnceWith("저장 fixture 오류");
     expect(harness.requests.filter(request => request.operation === "spatial.export")).toHaveLength(1);
     expect(harness.service.saveArtifact).toHaveBeenCalledTimes(1);
     expect(screen.queryByText("GeoJSON 파일을 저장했습니다.")).toBeNull();
-    expect((screen.getByRole("button", { name: "GeoJSON export" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(screen.getByLabelText("원본 속성").textContent).toContain("fixture-artifact");
+    expect(exportButton().disabled).toBe(false);
   });
 
   it("내보내기 서비스 오류는 저장 대화상자나 재내보내기를 실행하지 않는다", async () => {
@@ -270,10 +274,9 @@ describe("host modal과 common operations mock 검증", () => {
     await clickExport();
     // then
     expect(harness.service.saveArtifact).not.toHaveBeenCalled();
-    expect(screen.getByRole("alert").textContent).toContain("CAPABILITY_UNAVAILABLE");
-    expect(harness.toast.showError).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("alert").getAttribute("title")).toContain("CAPABILITY_UNAVAILABLE");
     expect(harness.requests.filter(request => request.operation === "spatial.export")).toHaveLength(1);
-    expect((screen.getByRole("button", { name: "GeoJSON export" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(exportButton().disabled).toBe(false);
   });
 
   it("모달을 닫은 뒤 내보내기 응답이 도착해도 저장 대화상자를 열지 않는다", async () => {
@@ -328,57 +331,89 @@ describe("host modal과 common operations mock 검증", () => {
     expect(screen.getByText("GeoJSON 파일을 저장했습니다.")).not.toBeNull();
   });
 
-  it("외부_basemap은_네트워크와_attribution_확인_후_적용한다", async () => {
-    // given
-    await openFixture();
-    fireEvent.change(screen.getByLabelText("HTTPS style URL"), { target: { value: "https://tiles.example/style.json" } });
-    fireEvent.change(screen.getByLabelText("제공자 attribution"), { target: { value: "<b>제공자</b>" } });
-    fireEvent.click(screen.getByLabelText("외부 네트워크와 제공자 라이선스 표시 확인"));
-    // when
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Basemap 적용" })); });
-    // then
-    expect(harness.requests.find(request => request.operation === "map.update")?.input).toEqual({ basemap: { style_url: "https://tiles.example/style.json", attribution: "<b>제공자</b>" } });
-    expect(document.querySelector(".spatial-attribution b")).toBeNull();
-    expect(screen.getByText("<b>제공자</b>")).not.toBeNull();
-    await waitFor(() => expect(FakeMap.instances[0].setStyle).toHaveBeenCalledWith("https://tiles.example/style.json"));
-  });
-
   it("저장된 외부 배경지도는 창에서 동의하기 전까지 요청하지 않는다", async () => {
     // given
-    const input = { ...structuredClone(mapFixture), basemap: { style_url: "https://tiles.example/style.json", attribution: "fixture" } };
+    const request = stubExternalStyle();
+    const input = withExternalBasemap("https://tiles.example/style.json");
     // when
     const actual = await openFixture(input);
     // then
     expect(actual.ack).toMatchObject({ gui_applied: false, rendered_version: null });
-    expect(FakeMap.instances[0].setStyle).not.toHaveBeenCalledWith(input.basemap.style_url);
-    expect(screen.getByText("외부 배경지도는 이 창에서 네트워크 사용을 확인하고 적용해야 표시됩니다.")).not.toBeNull();
+    expect(request).not.toHaveBeenCalled();
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "지정된 지도" }).checked).toBe(false);
+  });
+
+  it("외부 배경지도는 서버 주소를 확인하고 허용한 뒤에만 표시하며 출처는 글자로만 보인다", async () => {
+    // given
+    const request = stubExternalStyle();
+    await openFixture(withExternalBasemap("https://tiles.example/style.json", "<b>제공자</b>"));
+    fireEvent.click(screen.getByRole("radio", { name: "지정된 지도" }));
+    const asked = screen.getByRole("dialog", { name: "지정된 배경지도 허용" }).textContent;
+    const before = request.mock.calls.length;
+    // when
+    await click("허용하고 표시");
+    // then
+    expect(asked).toContain("tiles.example");
+    expect(before).toBe(0);
+    await waitFor(() => expect(FakeMap.instances[0].basemapSources()).toHaveLength(1));
+    expect(request).toHaveBeenCalledExactlyOnceWith("https://tiles.example/style.json", expect.anything());
+    expect(screen.getByText("<b>제공자</b>")).not.toBeNull();
+    expect(document.querySelector(".spatial-attribution b")).toBeNull();
+    expect(harness.requests.some(value => value.operation === "map.update")).toBe(false);
   });
 
   it("외부 요청이 배경지도 URL을 바꾸면 기존 동의를 재사용하지 않는다", async () => {
     // given
-    await openFixture();
-    fireEvent.change(screen.getByLabelText("HTTPS style URL"), { target: { value: "https://tiles.example/style.json" } });
-    fireEvent.change(screen.getByLabelText("제공자 attribution"), { target: { value: "fixture" } });
-    fireEvent.click(screen.getByLabelText("외부 네트워크와 제공자 라이선스 표시 확인"));
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Basemap 적용" })); });
-    await waitFor(() => expect(FakeMap.instances[0].setStyle).toHaveBeenCalledWith("https://tiles.example/style.json"));
+    const request = stubExternalStyle();
+    await openFixture(withExternalBasemap("https://tiles.example/style.json"));
+    fireEvent.click(screen.getByRole("radio", { name: "지정된 지도" }));
+    await click("허용하고 표시");
+    await waitFor(() => expect(FakeMap.instances[0].basemapSources()).toHaveLength(1));
     const changed = { ...structuredClone(harness.map), version: harness.map.version + 1, basemap: { style_url: "https://other.example/style.json", attribution: "other" } };
-    FakeMap.instances[0].setStyle.mockClear();
     // when
     const actual = await applyThroughHost(applyRequest("update", changed, 20));
     // then
     expect(actual).toMatchObject({ gui_applied: false, rendered_version: null });
-    expect(FakeMap.instances[0].setStyle).toHaveBeenCalledWith(expect.objectContaining({ sources: {} }));
-    expect(FakeMap.instances[0].setStyle).not.toHaveBeenCalledWith(changed.basemap.style_url);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "지정된 지도" }).checked).toBe(false);
+  });
+
+  it("배경지도 서버가 실패해도 지도 표시 응답은 성공이고 오프라인 배경을 알린다", async () => {
+    // given
+    harness.settings = { basemap: "streets" };
+    vi.stubGlobal("fetch", vi.fn(async () => { throw new TypeError("Failed to fetch"); }));
+    // when
+    const actual = await openFixture();
+    // then
+    expect(actual.ack).toMatchObject({ gui_applied: true, rendered_version: 1 });
+    await waitFor(() => expect(screen.getByText(/일반 배경을 불러오지 못해 오프라인 배경으로 표시합니다/)).not.toBeNull());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(FakeMap.instances[0].dataSources()).toEqual(["spatial:fixture-layer"]);
+  });
+
+  it("고른 배경지도를 기억해 다음 창에서도 쓴다", async () => {
+    // given
+    const { view } = await openFixture();
+    const first = screen.getByRole<HTMLInputElement>("radio", { name: "위성" }).checked;
+    await act(async () => { fireEvent.click(screen.getByRole("radio", { name: "오프라인" })); });
+    view.unmount();
+    // when
+    await openFixture();
+    // then
+    expect(first).toBe(true);
+    expect(harness.settings).toEqual({ basemap: "offline" });
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "오프라인" }).checked).toBe(true);
+    expect(FakeMap.instances[1].basemapSources()).toEqual([]);
   });
 
   it("version_conflict는_reload후_사용자_재시도를_요청한다", async () => {
     // given
     await openFixture();
     harness.failNext = "VERSION_CONFLICT";
+    fireEvent.click(screen.getByRole("button", { name: "시험 지도" }));
     fireEvent.change(screen.getByLabelText("지도 이름"), { target: { value: "변경" } });
     // when
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "이름 적용" })); });
+    await click("확인");
     // then
     expect(harness.requests.slice(-2).map(request => request.operation)).toEqual(["map.update","map.get"]);
     expect(harness.requests.filter(request => request.operation === "map.update")).toHaveLength(1);
@@ -408,6 +443,7 @@ describe("host modal과 common operations mock 검증", () => {
     const map = structuredClone(mapFixture);
     map.layers[0].source = { kind: "table", table: { database: null, schema: "public", table: "roads" }, column: "g", viewport: { ...WORLD }, source_srid: 4326, srid_filter: 0 };
     harness.map = map;
+    harness.page.page = { next_token: "more", has_more: true, resume_mode: "native" };
     await openFixture(map);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     FakeMap.instances[0].bounds = { west: 10, east: 20, south: -5, north: 5 };
@@ -427,8 +463,9 @@ describe("host modal과 common operations mock 검증", () => {
     const actual = screen.getByRole("dialog", { name: "공간 지도" });
     // then
     expect(actual.getAttribute("aria-modal")).toBe("true");
-    expect(screen.getByLabelText("MapLibre 지도")).not.toBeNull();
-    expect(screen.getByRole("button", { name: "지도 닫기" })).not.toBeNull();
+    expect(screen.getByRole("region", { name: "지도" })).not.toBeNull();
+    expect(screen.getByRole("radiogroup", { name: "배경지도" })).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /닫기/ })).toBeNull();
     expect(FakeMap.instances[0].canvas.getAttribute("aria-label")).toContain("방향키");
   });
 
@@ -439,12 +476,12 @@ describe("host modal과 common operations mock 검증", () => {
     harness.map = map;
     harness.page.row_references[0].identity = { columns: ["tenant","id"], values: ["001",7] };
     await openFixture(map);
-    await act(async () => { fireEvent.change(screen.getByLabelText("Feature 선택"), { target: { value: pageFixture.features[0].id } }); });
+    await act(async () => { fireEvent.click(screen.getByRole("option")); });
     // when
-    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "최신 행 별도 조회" })); });
+    await click("최신 행 조회");
     // then
     expect(harness.requests.filter(request => request.operation === "spatial.feature").map(request => request.input)).toEqual([{ result_id: "display-cache", feature_id: pageFixture.features[0].id }, { table: map.layers[0].source.table, identity: { columns: ["tenant","id"], values: ["001",7] } }]);
-    expect(screen.getAllByRole("status").some(status => status.textContent?.includes("snapshot을 교체하지 않았습니다"))).toBe(true);
+    expect(screen.getAllByRole("status").some(status => status.textContent?.includes("처음 불러온 데이터를 그대로"))).toBe(true);
     expect(harness.page.features[0].properties.g).toEqual(pageFixture.features[0].properties.g);
   });
 
@@ -458,20 +495,54 @@ describe("host modal과 common operations mock 검증", () => {
     // then
     expect(actual).toMatchObject({ gui_applied: false, rendered_version: null });
     expect(FakeMap.instances).toHaveLength(0);
-    expect(screen.getByRole("alert").textContent).toContain("asset");
+    expect(screen.getByRole("alert").textContent).toContain("지도에 필요한 파일을 불러오지 못했습니다");
   });
 
   it("Escape는_host_modal에_전달하고_map_자원을_해제한다", async () => {
     // given
     await openFixture();
-    const input = screen.getByLabelText("지도 이름");
-    input.focus();
+    fireEvent.click(screen.getByRole("button", { name: "시험 지도" }));
+    fireEvent.keyDown(screen.getByLabelText("지도 이름"), { key: "Escape" });
+    const afterEditing = [screen.queryByLabelText("지도 이름"), harness.closeModal.mock.calls.length];
     // when
-    fireEvent.keyDown(input, { key: "Escape" });
+    fireEvent.keyDown(screen.getByRole("button", { name: "시험 지도" }), { key: "Escape" });
     // then
+    expect(afterEditing).toEqual([null, 0]);
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(harness.closeModal).toHaveBeenCalledTimes(1);
     expect(FakeMap.instances[0].removed).toBe(true);
+  });
+});
+
+const resultContext = { connectionId: "toolbar-connection", tableName: null, driver: "postgresql-plus", resultId: "query-snapshot", resultSetIndex: 2, resultGeneration: 7 };
+function openSlowly() {
+  const late = deferred<void>();
+  const fallback = vi.mocked(harness.service.call).getMockImplementation()!;
+  vi.mocked(harness.service.call).mockImplementation(async request => {
+    if (request.operation !== "map.open") return fallback(request);
+    void harness.handler!(applyRequest("open", harness.map, 20));
+    await late.promise;
+    return { ...response(request, null), status: "failed", error: { code: "APPLY_TIMEOUT", message: "fixture", retryable: true, outcome: "applied", details: null } };
+  });
+  return late;
+}
+
+describe("지도 창이 열린 뒤의 도구 모음", () => {
+  it("창이 열리면 옵션을 닫고 늦은 시간 초과를 알리지 않는다", async () => {
+    // given
+    const late = openSlowly();
+    render(<><HostFixture /><MapToolbar pluginId="fixture" context={resultContext} /></>);
+    await screen.findByRole("button", { name: "공간 지도" });
+    await click("지도 열기 옵션");
+    await click("지도 열기");
+    const whileLoading = [screen.queryByRole("dialog", { name: "지도 열기 옵션" }), screen.queryByRole("dialog", { name: "공간 지도" })?.getAttribute("aria-modal")];
+    // when
+    await act(async () => { late.resolve(); });
+    await loadFixtureCss();
+    // then
+    expect(whileLoading).toEqual([null, "true"]);
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "공간 지도" }).disabled).toBe(false);
   });
 });
 
@@ -492,55 +563,47 @@ function mockOptionPages() {
     return { ...response(request, structuredClone(page), "display-cache"), page: page.page };
   });
 }
-async function navigateFeatureOptions() {
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Feature 다음 페이지" })); });
-  const nextFirst = (screen.getByLabelText("Feature 선택") as HTMLSelectElement).options[1].value;
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Feature 이전 페이지" })); });
-  const previousFirst = (screen.getByLabelText("Feature 선택") as HTMLSelectElement).options[1].value;
-  await act(async () => { fireEvent.change(screen.getByLabelText("Feature 목록 페이지"), { target: { value: "5" } }); });
-  const select = screen.getByLabelText("Feature 선택") as HTMLSelectElement;
-  const last = select.options[100].value;
-  await act(async () => { fireEvent.change(select, { target: { value: last } }); });
-  return { nextFirst, previousFirst, last, optionCount: select.options.length };
-}
-async function reloadFeatureOptions() {
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "더 보기" })); });
-  await waitFor(() => expect(screen.getByText(/1000 features/)).not.toBeNull());
-  const retained = (screen.getByLabelText("Feature 목록 페이지") as HTMLInputElement).value;
-  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "스타일 적용" })); });
-  const generationReset = (screen.getByLabelText("Feature 목록 페이지") as HTMLInputElement).value;
-  await act(async () => { fireEvent.change(screen.getByLabelText("Feature 목록 페이지"), { target: { value: "3" } }); });
-  const changed = structuredClone(harness.map);
-  changed.version++;
-  changed.layers[0].source = { kind: "query_result", result_id: "original-snapshot", result_set_index: 2, column_index: 5, skip_invalid: false, longitude_mode: "preserve" };
-  await applyThroughHost(applyRequest("update", changed, 20));
-  return { retained, generationReset, sourceReset: (screen.getByLabelText("Feature 목록 페이지") as HTMLInputElement).value };
-}
+const optionIds = () => screen.getAllByRole("option").map(option => option.getAttribute("data-feature-id"));
+const list = () => screen.getByRole("listbox", { name: "쿼리 결과 행 목록" });
 
-describe("Feature 선택 목록 페이지", () => {
-  it("백 개 목록의 이전과 다음 및 숫자 이동은 모든 원본 식별자에 접근한다", async () => {
+describe("행 목록", () => {
+  it("일부 행만 그리면서 키보드로 마지막 원본 식별자까지 선택한다", async () => {
     // given
     mockOptionPages();
     await openFixture();
+    const first = optionIds();
+    fireEvent.keyDown(list(), { key: "End" });
     // when
-    const actual = await navigateFeatureOptions();
+    await act(async () => { fireEvent.keyDown(list(), { key: "Enter" }); });
     // then
-    expect(actual).toEqual({ nextFirst: "original-snapshot:2:100", previousFirst: "original-snapshot:2:0", last: "original-snapshot:2:499", optionCount: 101 });
-    expect(screen.getByText("Feature 목록 401–500 / 500개")).not.toBeNull();
+    expect(first[0]).toBe("original-snapshot:2:0");
+    expect(first.length).toBeLessThan(40);
+    expect(optionIds().at(-1)).toBe("original-snapshot:2:499");
+    expect(optionIds().length).toBeLessThan(40);
+    expect(screen.getAllByRole("option").at(-1)?.getAttribute("aria-setsize")).toBe("500");
     expect(harness.requests.find(request => request.operation === "map.selection.set")?.input).toEqual({ feature_refs: [{ layer_id: "fixture-layer", feature_id: "original-snapshot:2:499" }] });
     expect(harness.requests.filter(request => request.operation === "spatial.query_result")).toHaveLength(1);
     expect(FakeMap.instances[0].sources.get("spatial:fixture-layer")?.data).toMatchObject({ features: expect.arrayContaining([{ type: "Feature", id: "original-snapshot:2:499:499", geometry: pageFixture.features[0].geometry, properties: { feature_id: "original-snapshot:2:499", layer_id: "fixture-layer" } }]) });
   });
 
-  it("더 보기는 목록 페이지를 유지하고 generation이나 source 변경은 처음으로 돌아간다", async () => {
+  it("더 보기는 보던 위치를 유지하고 source 변경은 처음으로 돌아간다", async () => {
     // given
     mockOptionPages();
     await openFixture();
-    await act(async () => { fireEvent.change(screen.getByLabelText("Feature 목록 페이지"), { target: { value: "3" } }); });
+    fireEvent.keyDown(list(), { key: "End" });
+    const before = optionIds();
+    await click("더 보기");
+    const retained = optionIds();
+    const total = screen.getAllByRole("option")[0].getAttribute("aria-setsize");
+    const changed = structuredClone(harness.map);
+    changed.version++;
+    changed.layers[0].source = { kind: "query_result", result_id: "original-snapshot", result_set_index: 2, column_index: 5, skip_invalid: false, longitude_mode: "preserve" };
     // when
-    const actual = await reloadFeatureOptions();
+    await applyThroughHost(applyRequest("update", changed, 20));
     // then
-    expect(actual).toEqual({ retained: "3", generationReset: "1", sourceReset: "1" });
+    expect(retained).toEqual(expect.arrayContaining(before));
+    expect(total).toBe("1000");
+    expect(optionIds()[0]).toBe("original-snapshot:2:0");
     expect(harness.requests.filter(request => request.operation === "spatial.query_result")).toHaveLength(3);
     expect(harness.requests.some(request => request.operation === "query.execute")).toBe(false);
   });

@@ -33,18 +33,17 @@ export const WORLD: Viewport = { west: -180, east: 180, south: -90, north: 90, w
 export const CAMERA_LATITUDE = 85.05112878;
 export const PAGE_LIMIT = { features: 1000, coordinates: 100_000, bytes: 8 * 1024 * 1024 };
 export const LAYER_LIMIT = { features: 10_000, coordinates: 250_000, bytes: 32 * 1024 * 1024 };
-export const DEFAULT_STYLE: Style = { point: { color: "#3b82f6", radius: 5, opacity: 0.9 }, line: { color: "#3b82f6", width: 2, opacity: 0.9 }, polygon: { color: "#3b82f6", opacity: 0.35 } };
 
 export class SpatialUiError extends Error {
-  constructor(public code: string, message: string) { super(message); this.name = "SpatialUiError"; }
+  constructor(public code: string, message: string, public detail = "") { super(message); this.name = "SpatialUiError"; }
 }
 export function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new SpatialUiError("INVALID_ARGUMENT", "잘못된 서비스 응답입니다.");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new SpatialUiError("INVALID_ARGUMENT", "앱에서 받은 응답을 읽지 못했습니다.");
   return value as Record<string, unknown>;
 }
 export function safeInteger(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0; }
 export function validateViewport(viewport: Viewport): void {
-  if (![viewport.west, viewport.east, viewport.south, viewport.north].every(Number.isFinite) || viewport.west < -180 || viewport.west > 180 || viewport.east < -180 || viewport.east > 180 || viewport.south < -90 || viewport.north > 90 || viewport.south > viewport.north || (viewport.world !== undefined && typeof viewport.world !== "boolean")) throw new SpatialUiError("INVALID_ARGUMENT", "WGS84 지도 범위를 확인하세요.");
+  if (![viewport.west, viewport.east, viewport.south, viewport.north].every(Number.isFinite) || viewport.west < -180 || viewport.west > 180 || viewport.east < -180 || viewport.east > 180 || viewport.south < -90 || viewport.north > 90 || viewport.south > viewport.north || (viewport.world !== undefined && typeof viewport.world !== "boolean")) throw new SpatialUiError("INVALID_ARGUMENT", "지도 범위가 올바르지 않습니다.");
 }
 export function cameraBounds(viewport: Viewport): [[number, number], [number, number]] {
   validateViewport(viewport);
@@ -54,52 +53,52 @@ export function cameraBounds(viewport: Viewport): [[number, number], [number, nu
 }
 export function validateBasemap(basemap: Basemap): void {
   let url: URL;
-  try { url = new URL(basemap.style_url); } catch { throw new SpatialUiError("INVALID_ARGUMENT", "HTTPS basemap URL을 입력하세요."); }
-  if (url.protocol !== "https:" || url.username || url.password || /[\s\\\u0000-\u001f\u007f]/u.test(basemap.style_url) || basemap.style_url.length > 2048 || basemap.attribution.length > 4096) throw new SpatialUiError("INVALID_ARGUMENT", "Basemap은 사용자 정보 없는 HTTPS URL이어야 합니다.");
+  try { url = new URL(basemap.style_url); } catch { throw new SpatialUiError("INVALID_ARGUMENT", "배경지도 주소가 올바르지 않습니다."); }
+  if (url.protocol !== "https:" || url.username || url.password || /[\s\\\u0000-\u001f\u007f]/u.test(basemap.style_url) || basemap.style_url.length > 2048 || basemap.attribution.length > 4096) throw new SpatialUiError("INVALID_ARGUMENT", "배경지도 주소는 로그인 정보가 없는 HTTPS 주소여야 합니다.");
 }
 export function parseMap(value: unknown): MapState {
   const map = object(value);
-  if (typeof map.map_id !== "string" || !map.map_id || typeof map.name !== "string" || !safeInteger(map.version) || !Array.isArray(map.layers) || !Array.isArray(map.selected_feature_refs)) throw new SpatialUiError("INVALID_ARGUMENT", "지도 상태를 확인할 수 없습니다.");
+  if (typeof map.map_id !== "string" || !map.map_id || typeof map.name !== "string" || !safeInteger(map.version) || !Array.isArray(map.layers) || !Array.isArray(map.selected_feature_refs)) throw new SpatialUiError("INVALID_ARGUMENT", "지도 정보를 읽지 못했습니다.");
   const result = map as unknown as MapState;
   validateViewport(result.viewport);
   if (result.basemap) validateBasemap(result.basemap);
   const ids = new Set<string>();
   for (const layer of result.layers) {
-    if (!layer.layer_id || !layer.connection_id || !safeInteger(layer.generation) || ids.has(layer.layer_id)) throw new SpatialUiError("INVALID_ARGUMENT", "레이어 상태가 유효하지 않습니다.");
+    if (!layer.layer_id || !layer.connection_id || !safeInteger(layer.generation) || ids.has(layer.layer_id)) throw new SpatialUiError("INVALID_ARGUMENT", "레이어 정보를 읽지 못했습니다.");
     ids.add(layer.layer_id);
     validateSource(layer.source);
   }
   return result;
 }
 export function validateSource(source: LayerSource): void {
-  if (source.source_srid != null && (!safeInteger(source.source_srid) || source.source_srid === 0)) throw new SpatialUiError("INVALID_ARGUMENT", "Source SRID는 양의 정수여야 합니다.");
+  if (source.source_srid != null && (!safeInteger(source.source_srid) || source.source_srid === 0)) throw new SpatialUiError("INVALID_ARGUMENT", "좌표계(SRID)는 1 이상의 정수여야 합니다.");
   if (source.kind === "query_result") {
-    if (!source.result_id || !safeInteger(source.result_set_index) || !safeInteger(source.column_index)) throw new SpatialUiError("INVALID_ARGUMENT", "결과 snapshot과 열 index를 확인하세요.");
+    if (!source.result_id || !safeInteger(source.result_set_index) || !safeInteger(source.column_index)) throw new SpatialUiError("INVALID_ARGUMENT", "지도에 표시할 조회 결과를 확인할 수 없습니다.");
   } else if (source.kind === "table") {
-    if (!source.table.table || !source.column || (source.srid_filter != null && (!safeInteger(source.srid_filter) || source.srid_filter > 999999))) throw new SpatialUiError("INVALID_ARGUMENT", "Table SRID filter를 확인하세요.");
+    if (!source.table.table || !source.column || (source.srid_filter != null && (!safeInteger(source.srid_filter) || source.srid_filter > 999999))) throw new SpatialUiError("INVALID_ARGUMENT", "지도에 표시할 테이블이나 SRID 필터를 확인해 주세요.");
     validateViewport(source.viewport);
-  } else throw new SpatialUiError("INVALID_ARGUMENT", "지도 source가 유효하지 않습니다.");
+  } else throw new SpatialUiError("INVALID_ARGUMENT", "지도에 표시할 데이터 종류를 확인할 수 없습니다.");
 }
 export function countGeometry(value: unknown, depth = 1): number {
   if (value === null) return 0;
-  if (depth > 128) throw new SpatialUiError("INVALID_GEOMETRY", "공간 중첩은 128단계까지 지원합니다.");
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new SpatialUiError("INVALID_GEOMETRY", "공간 객체가 유효하지 않습니다.");
+  if (depth > 128) throw new SpatialUiError("INVALID_GEOMETRY", "도형이 너무 깊게 중첩되어 표시할 수 없습니다.");
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new SpatialUiError("INVALID_GEOMETRY", "도형 데이터를 읽을 수 없습니다.");
   const geometry = value as Record<string, unknown>;
   const position = (input: unknown): number => {
-    if (!Array.isArray(input) || input.length !== 2 || !input.every(item => typeof item === "number" && Number.isFinite(item)) || input[0] < -180 || input[0] > 180 || input[1] < -90 || input[1] > 90) throw new SpatialUiError("INVALID_GEOMETRY", "표시 좌표는 유한한 WGS84 XY여야 합니다.");
+    if (!Array.isArray(input) || input.length !== 2 || !input.every(item => typeof item === "number" && Number.isFinite(item)) || input[0] < -180 || input[0] > 180 || input[1] < -90 || input[1] > 90) throw new SpatialUiError("INVALID_GEOMETRY", "경위도 범위를 벗어난 좌표가 있습니다.");
     return 1;
   };
   const nested = (input: unknown, level: number): number => {
-    if (!Array.isArray(input)) throw new SpatialUiError("INVALID_GEOMETRY", "좌표 배열이 유효하지 않습니다.");
+    if (!Array.isArray(input)) throw new SpatialUiError("INVALID_GEOMETRY", "좌표를 읽을 수 없는 도형이 있습니다.");
     return level === 0 ? position(input) : input.reduce<number>((sum, child) => sum + nested(child, level - 1), 0);
   };
   const line = (input: unknown): number => {
-    if (!Array.isArray(input) || input.length === 1) throw new SpatialUiError("INVALID_GEOMETRY", "LineString은 두 좌표 이상이 필요합니다.");
+    if (!Array.isArray(input) || input.length === 1) throw new SpatialUiError("INVALID_GEOMETRY", "좌표가 두 개보다 적은 선이 있습니다.");
     return nested(input, 1);
   };
   const polygon = (input: unknown): number => {
-    if (!Array.isArray(input)) throw new SpatialUiError("INVALID_GEOMETRY", "Polygon ring이 유효하지 않습니다.");
-    for (const ring of input) if (!Array.isArray(ring) || ring.length < 4 || JSON.stringify(ring[0]) !== JSON.stringify(ring[ring.length - 1])) throw new SpatialUiError("INVALID_GEOMETRY", "Polygon ring은 닫힌 네 좌표 이상이어야 합니다.");
+    if (!Array.isArray(input)) throw new SpatialUiError("INVALID_GEOMETRY", "경계를 읽을 수 없는 면이 있습니다.");
+    for (const ring of input) if (!Array.isArray(ring) || ring.length < 4 || JSON.stringify(ring[0]) !== JSON.stringify(ring[ring.length - 1])) throw new SpatialUiError("INVALID_GEOMETRY", "경계가 닫히지 않은 면이 있습니다.");
     return nested(input, 2);
   };
   switch (geometry.type) {
@@ -110,27 +109,27 @@ export function countGeometry(value: unknown, depth = 1): number {
     case "MultiLineString": if (Array.isArray(geometry.coordinates)) return geometry.coordinates.reduce<number>((sum, child) => sum + line(child), 0); break;
     case "MultiPolygon": if (Array.isArray(geometry.coordinates)) return geometry.coordinates.reduce<number>((sum, child) => sum + polygon(child), 0); break;
     case "GeometryCollection": if (Array.isArray(geometry.geometries) && geometry.geometries.every(child => child !== null)) return geometry.geometries.reduce<number>((sum, child) => sum + countGeometry(child, depth + 1), 0); break;
-    default: throw new SpatialUiError("UNSUPPORTED_TYPE", "이 공간 형식은 지도에서 지원하지 않습니다.");
+    default: throw new SpatialUiError("UNSUPPORTED_TYPE", "지도에 표시할 수 없는 공간 형식입니다.");
   }
-  throw new SpatialUiError("INVALID_GEOMETRY", "GeometryCollection이 유효하지 않습니다.");
+  throw new SpatialUiError("INVALID_GEOMETRY", "도형 묶음을 읽을 수 없습니다.");
 }
 export function pageBytes(page: FeaturePage): number { return new TextEncoder().encode(JSON.stringify(page)).byteLength; }
 export function parsePage(value: unknown): FeaturePage {
   const input = object(structuredClone(value));
-  if (!Array.isArray(input.features) || !Array.isArray(input.row_references) || !Array.isArray(input.warnings) || !Array.isArray(input.feature_errors)) throw new SpatialUiError("INVALID_ARGUMENT", "공간 page가 유효하지 않습니다.");
+  if (!Array.isArray(input.features) || !Array.isArray(input.row_references) || !Array.isArray(input.warnings) || !Array.isArray(input.feature_errors)) throw new SpatialUiError("INVALID_ARGUMENT", "공간 데이터를 읽지 못했습니다.");
   const page = input as unknown as FeaturePage;
-  if (page.features.length !== page.row_references.length || page.features.length > PAGE_LIMIT.features || pageBytes(page) > PAGE_LIMIT.bytes) throw new SpatialUiError("RESOURCE_LIMIT", "공간 page 상한을 초과했습니다.");
+  if (page.features.length !== page.row_references.length || page.features.length > PAGE_LIMIT.features || pageBytes(page) > PAGE_LIMIT.bytes) throw new SpatialUiError("RESOURCE_LIMIT", "한 번에 받을 수 있는 공간 데이터 크기를 넘었습니다.");
   let coordinates = 0;
   const ids = new Set<string>();
   for (let index = 0; index < page.features.length; index++) {
     const feature = page.features[index];
-    if (feature.type !== "Feature" || !feature.id || ids.has(feature.id) || page.row_references[index].feature_id !== feature.id || !safeInteger(page.row_references[index].row_ordinal)) throw new SpatialUiError("INVALID_ARGUMENT", "Feature와 row reference가 일치하지 않습니다.");
+    if (feature.type !== "Feature" || !feature.id || ids.has(feature.id) || page.row_references[index].feature_id !== feature.id || !safeInteger(page.row_references[index].row_ordinal)) throw new SpatialUiError("INVALID_ARGUMENT", "행과 도형의 연결 정보가 맞지 않습니다.");
     ids.add(feature.id);
     object(feature.properties);
     coordinates += countGeometry(feature.geometry);
     if (feature.geometry && countGeometry(feature.geometry) === 0) feature.geometry = null;
   }
-  if (coordinates > PAGE_LIMIT.coordinates) throw new SpatialUiError("RESOURCE_LIMIT", "공간 좌표 상한을 초과했습니다.");
-  if (!page.page || !page.limits || page.page.has_more !== (page.page.next_token !== null) || (page.page.has_more && page.page.resume_mode === "none")) throw new SpatialUiError("INVALID_ARGUMENT", "공간 continuation이 유효하지 않습니다.");
+  if (coordinates > PAGE_LIMIT.coordinates) throw new SpatialUiError("RESOURCE_LIMIT", "한 번에 받을 수 있는 좌표 수를 넘었습니다.");
+  if (!page.page || !page.limits || page.page.has_more !== (page.page.next_token !== null) || (page.page.has_more && page.page.resume_mode === "none")) throw new SpatialUiError("INVALID_ARGUMENT", "이어서 불러올 위치 정보를 읽지 못했습니다.");
   return page;
 }

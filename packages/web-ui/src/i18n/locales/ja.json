@@ -3126,6 +3126,8 @@
       "showRow": "グリッドで {{row}} 行目を表示",
       "moreRows": "ほか {{count}} 行",
       "emptyNoRowsTitle": "プロットする行がありません",
+      "emptySpatialTitle": "この結果には空間列があります",
+      "emptySpatialHint": "図形は Spatial プラグインの空間マップで表示できます。",
       "emptyNoColumnsTitle": "緯度と経度の列がありません",
       "emptyNoColumnsHint": "マップには数値列が 2 つ必要です。緯度用と経度用です。",
       "emptyMaskedTitle": "座標の列がマスクされています",

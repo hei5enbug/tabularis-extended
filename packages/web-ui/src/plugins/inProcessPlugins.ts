@@ -51,9 +51,34 @@ export function pluginComponentFrom(raw: unknown): React.ComponentType<SlotCompo
         : null;
 }
 
+const BUNDLE_GLOBAL = '__tabularis_plugin__';
+
+function runBundle(pluginId: string, source: string): Promise<unknown> {
+    const host = window as unknown as Record<string, unknown>;
+    const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));
+    const script = document.createElement('script');
+    return new Promise<unknown>((resolve, reject) => {
+        script.onload = () => {
+            const exported = host[BUNDLE_GLOBAL] ?? null;
+            host[BUNDLE_GLOBAL] = undefined;
+            resolve(exported);
+        };
+        script.onerror = () => reject(new Error(`The script of plugin "${pluginId}" was refused`));
+        script.src = url;
+        document.head.append(script);
+    }).finally(() => {
+        script.remove();
+        URL.revokeObjectURL(url);
+    });
+}
+
+let lastBundle: Promise<unknown> = Promise.resolve();
+
 /**
- * Evaluates a fork-owned plugin's IIFE bundle in the main window and returns its
- * slot component, or `null` when the bundle exports none.
+ * Runs a fork-owned plugin's IIFE bundle in the main window and returns its
+ * slot component, or `null` when the bundle exports none. The app CSP refuses
+ * string evaluation, so the bundle runs as a blob script. Bundles publish their
+ * export under one shared global name, so they run one at a time.
  */
 export async function loadInProcessComponent(
     client: TabularisClient,
@@ -62,12 +87,8 @@ export async function loadInProcessComponent(
 ): Promise<React.ComponentType<SlotComponentProps> | null> {
     exposePluginGlobals();
     const source = await client.readPluginAsset(pluginId, modulePath);
-    const evaluate = new Function(
-        'React',
-        'ReactJSXRuntime',
-        '__TABULARIS_API__',
-        source +
-            "\n return typeof __tabularis_plugin__ !== 'undefined' ? __tabularis_plugin__ : null;",
-    );
-    return pluginComponentFrom(evaluate(React, ReactJSXRuntime, pluginApi) as unknown);
+    const previous = lastBundle;
+    const run = previous.catch(() => undefined).then(() => runBundle(pluginId, source));
+    lastBundle = run;
+    return pluginComponentFrom(await run);
 }

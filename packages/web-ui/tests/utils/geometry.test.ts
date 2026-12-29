@@ -135,6 +135,35 @@ describe('geometry utils', () => {
     });
 
     describe('formatGeometricValue', () => {
+        const wrap = (hex: string, extra: Record<string, unknown> = {}) => ({
+            kind: 'spatial',
+            native_type: 'geometry',
+            srid: 4326,
+            dimensions: 'XY',
+            encoding: 'ewkb-base64',
+            value: Buffer.from(hex, 'hex').toString('base64'),
+            is_empty: false,
+            ...extra,
+        });
+
+        it('should show a PostGIS EWKB value as WKT instead of [object Object]', () => {
+            expect(
+                formatGeometricValue(wrap('0101000020E6100000295C8FC2F5BE5F40F6285C8FC2C54240')),
+            ).toBe('POINT(126.98375 37.545)');
+        });
+
+        it('should show an empty PostGIS point as EMPTY instead of NaN coordinates', () => {
+            expect(
+                formatGeometricValue(
+                    wrap('0101000020E6100000000000000000F87F000000000000F87F', {is_empty: true}),
+                ),
+            ).toBe('POINT EMPTY');
+        });
+
+        it('should name the type when a PostGIS value cannot be parsed', () => {
+            expect(formatGeometricValue(wrap('ff'))).toBe('geometry (SRID 4326)');
+        });
+
         it('should return NULL for null values', () => {
             expect(formatGeometricValue(null)).toBe('NULL');
             expect(formatGeometricValue(undefined)).toBe('NULL');

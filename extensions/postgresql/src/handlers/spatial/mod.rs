@@ -7,6 +7,7 @@ pub mod ewkb;
 pub mod exact;
 pub mod explain;
 pub mod legacy_rows;
+pub mod projection;
 pub mod service;
 pub mod sessions;
 pub mod sql;

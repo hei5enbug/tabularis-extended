@@ -17,18 +17,19 @@ export interface CompatTableQuery {
 
 export interface CompatFeaturePage {
   features: Feature[];
+  srids: number[];
   coordinates: number;
   bytes: number;
   truncated: boolean;
 }
 
 export function sqlLiteral(value: string): string {
-  if (value.includes("\0")) throw new SpatialUiError("INVALID_ARGUMENT", "PostgreSQL 이름에 NUL 문자를 사용할 수 없습니다.");
+  if (value.includes("\0")) throw new SpatialUiError("INVALID_ARGUMENT", "테이블이나 스키마 이름에 사용할 수 없는 문자가 있습니다.");
   return `'${value.replaceAll("'", "''")}'`;
 }
 
 export function sqlIdentifier(value: string): string {
-  if (!value || value.includes("\0")) throw new SpatialUiError("INVALID_ARGUMENT", "PostgreSQL 식별자가 유효하지 않습니다.");
+  if (!value || value.includes("\0")) throw new SpatialUiError("INVALID_ARGUMENT", "테이블이나 스키마 이름이 올바르지 않습니다.");
   return `"${value.replaceAll('"', '""')}"`;
 }
 
@@ -88,7 +89,7 @@ function parseGeometry(value: unknown): Geometry | null {
   let parsed: unknown = value;
   if (typeof value === "string") {
     try { parsed = JSON.parse(value); }
-    catch { throw new SpatialUiError("INVALID_GEOMETRY", "PostGIS에서 받은 GeoJSON을 읽을 수 없습니다."); }
+    catch { throw new SpatialUiError("INVALID_GEOMETRY", "데이터베이스에서 받은 도형을 읽지 못했습니다."); }
   }
   countGeometry(parsed);
   return parsed as Geometry;
@@ -98,10 +99,10 @@ function parseProperties(value: unknown): Record<string, Json> {
   let parsed: unknown = value;
   if (typeof value === "string") {
     try { parsed = JSON.parse(value); }
-    catch { throw new SpatialUiError("INVALID_ARGUMENT", "PostGIS에서 받은 속성을 읽을 수 없습니다."); }
+    catch { throw new SpatialUiError("INVALID_ARGUMENT", "데이터베이스에서 받은 속성을 읽지 못했습니다."); }
   }
   if (parsed == null) return {};
-  if (typeof parsed !== "object" || Array.isArray(parsed)) throw new SpatialUiError("INVALID_ARGUMENT", "PostGIS에서 받은 속성 객체가 유효하지 않습니다.");
+  if (typeof parsed !== "object" || Array.isArray(parsed)) throw new SpatialUiError("INVALID_ARGUMENT", "데이터베이스에서 받은 속성 형식이 올바르지 않습니다.");
   return parsed as Record<string, Json>;
 }
 
@@ -110,6 +111,7 @@ export function parseTableRows(rows: unknown[][], sourceSrid?: number): CompatFe
     throw new SpatialUiError("INVALID_ARGUMENT", "SRID는 1부터 999999 사이의 정수여야 합니다.");
   }
   const features: Feature[] = [];
+  const srids: number[] = [];
   let coordinates = 0;
   let truncated = rows.length > PAGE_LIMIT.features;
   const encoder = new TextEncoder();
@@ -117,10 +119,10 @@ export function parseTableRows(rows: unknown[][], sourceSrid?: number): CompatFe
   const collectionSuffix = encoder.encode("]}").byteLength;
   let bytes = collectionPrefix;
   for (const [index, row] of rows.slice(0, PAGE_LIMIT.features).entries()) {
-    if (!Array.isArray(row) || row.length < 3) throw new SpatialUiError("INVALID_ARGUMENT", "PostGIS 행 응답이 유효하지 않습니다.");
+    if (!Array.isArray(row) || row.length < 3) throw new SpatialUiError("INVALID_ARGUMENT", "데이터베이스에서 받은 행을 읽지 못했습니다.");
     const rowSrid = Number(row[1]);
-    if (!Number.isSafeInteger(rowSrid) || rowSrid < 0) throw new SpatialUiError("INVALID_ARGUMENT", "행의 SRID를 확인할 수 없습니다.");
-    if (rowSrid === 0 && sourceSrid === undefined) throw new SpatialUiError("SRID_REQUIRED", "SRID가 0인 행이 있습니다. 원본 좌표계 SRID를 입력한 뒤 다시 조회하세요.");
+    if (!Number.isSafeInteger(rowSrid) || rowSrid < 0) throw new SpatialUiError("INVALID_ARGUMENT", "행의 좌표계(SRID)를 확인할 수 없습니다.");
+    if (rowSrid === 0 && sourceSrid === undefined) throw new SpatialUiError("SRID_REQUIRED", "좌표계(SRID)가 없는 행이 있습니다. 좌표계를 선택한 뒤 다시 조회해 주세요.");
     const geometry = parseGeometry(row[0]);
     const properties = parseProperties(row[2]);
     const feature: Feature = { type: "Feature", id: `compat:${index + 1}`, geometry, properties };
@@ -134,7 +136,8 @@ export function parseTableRows(rows: unknown[][], sourceSrid?: number): CompatFe
     coordinates = nextCoordinates;
     bytes = nextBytes;
     features.push(feature);
+    srids.push(rowSrid || sourceSrid || 0);
   }
   bytes += collectionSuffix;
-  return { features, coordinates, bytes, truncated };
+  return { features, srids, coordinates, bytes, truncated };
 }

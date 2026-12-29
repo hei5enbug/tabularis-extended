@@ -1308,6 +1308,80 @@ async fn geography의_날짜변경선_선은_구면_경로를_분할하고_원�
 }
 
 #[tokio::test]
+async fn 경도_180을_넘는_점도_shortest_모드에서_지도_범위로_옮긴다() {
+    for port in ports() {
+        // given
+        let f = Fixture::new(port).await;
+        let beyond = f.wrapper("POINT(190 0)", 4326, "geometry").await;
+        let within = f.wrapper("POINT(127 37)", 4326, "geometry").await;
+        // when
+        let response = f
+            .call(
+                "spatial_transform_values",
+                json!({"values":[beyond,within],"longitude_mode":"shortest"}),
+            )
+            .await;
+        // then
+        assert_eq!(
+            response["result"]["geometries"],
+            json!([
+                {"type":"Point","coordinates":[-170,0]},
+                {"type":"Point","coordinates":[127,37]}
+            ]),
+            "{response}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn 묶음_변환에서_실패한_값만_건너뛰고_나머지_순서를_유지한다() {
+    for port in ports() {
+        // given
+        let f = Fixture::new(port).await;
+        let first = f.wrapper("POINT(1 0)", 4326, "geometry").await;
+        let unknown_srid = f.wrapper("POINT(2 0)", 999_998, "geometry").await;
+        let invalid = f
+            .wrapper("POLYGON((0 0,2 2,0 2,2 0,0 0))", 4326, "geometry")
+            .await;
+        let geography = f.wrapper("POINT(3 0)", 4326, "geography").await;
+        let last = f
+            .wrapper("POINT(111319.49079327357 0)", 3857, "geometry")
+            .await;
+        // when
+        let response = f
+            .call(
+                "spatial_transform_values",
+                json!({"values":[first,unknown_srid,null,invalid,geography,last],"skip_invalid":true}),
+            )
+            .await;
+        // then
+        let result = &response["result"];
+        let x = |index: usize| {
+            result["geometries"][index]["coordinates"][0]
+                .as_f64()
+                .map(|value| value.round())
+        };
+        assert_eq!(
+            [x(0), x(1), x(2), x(3), x(4), x(5)],
+            [Some(1.0), None, None, None, Some(3.0), Some(1.0)],
+            "{response}"
+        );
+        let skipped: Vec<_> = result["feature_errors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|error| {
+                (
+                    error["index"].as_u64().unwrap(),
+                    error["code"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(skipped, [(1, "INVALID_GEOMETRY"), (3, "INVALID_GEOMETRY")]);
+    }
+}
+
+#[tokio::test]
 async fn 지원하지_않는_곡선과_잘못된_폴리곤은_명시적으로만_건너뛴다() {
     for port in ports() {
         // given

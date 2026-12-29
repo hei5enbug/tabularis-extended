@@ -1,11 +1,14 @@
 import {act, renderHook, waitFor} from '@testing-library/react';
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, describe, expect, it, vi} from 'vitest';
 import {invoke} from '@tauri-apps/api/core';
 import {useConnectionCatalogue} from '@/hooks/useConnectionCatalogue';
 
 vi.mock('@/hooks/useTabularisClient', () => import('../support/tauriBackedHooks'));
 vi.mock('@/hooks/usePlatformCapabilities', () => import('../support/tauriBackedHooks'));
-vi.mock('@/hooks/useDrivers', () => ({useDrivers: () => ({allDrivers: []})}));
+const registeredDrivers = vi.hoisted(() => ({current: [] as unknown[]}));
+vi.mock('@/hooks/useDrivers', () => ({
+    useDrivers: () => ({allDrivers: registeredDrivers.current}),
+}));
 vi.mock('@/hooks/useSettings', () => ({useSettings: () => ({settings: {}})}));
 
 describe('useConnectionCatalogue', () => {
@@ -57,5 +60,56 @@ describe('useConnectionCatalogue kind filter', () => {
         expect(slugs).toEqual(expect.arrayContaining(['oracle', 'legacy-driver']));
         expect(slugs).not.toContain('nord-theme');
         expect(result.current.registry).toHaveLength(3);
+    });
+});
+
+describe('useConnectionCatalogue local drivers', () => {
+    afterEach(() => {
+        registeredDrivers.current = [];
+    });
+
+    it('offers an installed local driver next to a registry driver of the same engine', async () => {
+        // given
+        const driver = (id: string, name: string) => ({
+            id,
+            name,
+            version: '1.0.0',
+            description: '',
+            default_port: 5432,
+            engine: 'postgresql',
+            paradigms: ['relational'],
+            capabilities: {},
+        });
+        registeredDrivers.current = [
+            driver('postgresql', 'PostgreSQL'),
+            driver('postgresql-plus', 'PostgreSQL Plus'),
+        ];
+        vi.mocked(invoke).mockResolvedValue([
+            {
+                ...driver('postgresql', 'PostgreSQL'),
+                author: '',
+                homepage: '',
+                latest_version: '1.0.0',
+                releases: [],
+                installed_version: '1.0.0',
+                update_available: false,
+                platform_supported: true,
+                kind: 'driver',
+            },
+        ]);
+        const {result} = renderHook(() => useConnectionCatalogue());
+
+        // when
+        await act(async () => {
+            await result.current.refresh();
+        });
+
+        // then
+        await waitFor(() => expect(result.current.registry).toHaveLength(1));
+        expect(result.current.groups).toHaveLength(1);
+        expect(result.current.groups[0].drivers.map((d) => d.slug)).toEqual([
+            'postgresql',
+            'postgresql-plus',
+        ]);
     });
 });

@@ -1,4 +1,4 @@
-import {describe, expect, it, vi} from 'vitest';
+import {afterEach, beforeEach, describe, expect, it, vi} from 'vitest';
 import {render, waitFor} from '@testing-library/react';
 import {useContext} from 'react';
 import {invoke} from '@tauri-apps/api/core';
@@ -6,6 +6,7 @@ import {PluginSlotProvider} from '../../src/contexts/PluginSlotProvider';
 import {PluginSlotContext} from '../../src/contexts/PluginSlotContext';
 import {SettingsContext, DEFAULT_SETTINGS} from '../../src/contexts/SettingsContext';
 import type {PluginSlotRegistryType} from '../../src/contexts/PluginSlotContext';
+import {runBlobScripts} from '../support/blobScripts';
 
 vi.mock('@/hooks/useTabularisClient', () => import('../support/tauriBackedHooks'));
 vi.mock('i18next', () => ({
@@ -19,6 +20,12 @@ function Consumer({receive}: {receive(value: PluginSlotRegistryType): void}) {
 }
 
 describe('명시적 UI extension', () => {
+    let stopScripts: () => void;
+    beforeEach(() => {
+        stopScripts = runBlobScripts();
+    });
+    afterEach(() => stopScripts());
+
     it('앱지도렌더러는활성연결없이슬롯을로드한다', async () => {
         // Given
         vi.mocked(invoke).mockReset();

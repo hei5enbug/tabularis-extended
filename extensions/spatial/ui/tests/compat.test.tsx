@@ -31,6 +31,9 @@ vi.mock("@tabularis/plugin-api", () => ({
   usePluginTheme: undefined,
   usePluginToast: undefined,
   usePluginTranslation: undefined,
+  usePluginSetting: undefined,
+  openUrl: undefined,
+  copyText: undefined,
 }));
 
 vi.mock("maplibre-gl", async importOriginal => {
@@ -63,6 +66,7 @@ afterEach(() => {
   Reflect.deleteProperty(URL, "revokeObjectURL");
 });
 
+const count = () => screen.getByRole("status", { name: "표시한 행 수" }).textContent;
 const slotContext = { connectionId: "roads-connection", driver: "postgres", tableName: "roads", schema: "public" };
 const slotProps: SlotComponentProps = { context: slotContext, pluginId: "spatial" };
 
@@ -77,11 +81,11 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     // given
     render(<ModalHost />);
     // when
-    fireEvent.click(screen.getByRole("button", { name: "Map" }));
+    fireEvent.click(screen.getByRole("button", { name: "지도" }));
     // then
     expect(screen.getByRole("dialog", { name: "기본 지도 모달" })).not.toBeNull();
-    expect(screen.getByText(/현재 테이블을 새로 조회합니다/)).not.toBeNull();
-    expect(compatHarness.modal.openModal).toHaveBeenCalledWith(expect.objectContaining({ title: "PostGIS 기본 지도", size: "xl" }));
+    expect(screen.getByText(/테이블을 새로 조회해 최대 1,000행까지 표시합니다/)).not.toBeNull();
+    expect(compatHarness.modal.openModal).toHaveBeenCalledWith(expect.objectContaining({ title: "공간 지도", size: "xl" }));
   });
 
   it("PostgreSQL이 아니면 기본 지도 버튼을 숨깁니다.", () => {
@@ -90,7 +94,7 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     // when
     render(<SpatialPlugin context={context} pluginId="spatial" />);
     // then
-    expect(screen.queryByRole("button", { name: "Map" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "지도" })).toBeNull();
   });
 
   it("테이블 정보가 없어도 PostgreSQL 연결에는 기본 지도 버튼을 표시합니다.", () => {
@@ -99,20 +103,20 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     // when
     render(<SpatialPlugin context={context} pluginId="spatial" />);
     // then
-    expect(screen.queryByRole("button", { name: "Map" })).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "지도" })).not.toBeNull();
   });
 
   it("빈 슬롯에서 테이블을 입력하면 기존 지도 모달이 해당 테이블을 조회합니다.", async () => {
     // given
     render(<ModalHost context={{}} />);
-    fireEvent.click(screen.getByRole("button", { name: "Map" }));
+    fireEvent.click(screen.getByRole("button", { name: "지도" }));
     fireEvent.change(screen.getByLabelText("스키마"), { target: { value: " public " } });
     fireEvent.change(screen.getByLabelText("테이블"), { target: { value: " roads " } });
     // when
     fireEvent.submit(screen.getByRole("form", { name: "지도 테이블" }));
     // then
     await waitFor(() => expect(compatHarness.executeQuery).toHaveBeenCalledTimes(3));
-    expect(screen.getByText(/현재 테이블을 새로 조회합니다/)).not.toBeNull();
+    expect(screen.getByText(/테이블을 새로 조회해 최대 1,000행까지 표시합니다/)).not.toBeNull();
     expect(compatHarness.executeQuery.mock.calls[0][0]).toContain("pg_catalog.pg_extension");
     expect(compatHarness.executeQuery.mock.calls[1][0]).toContain("f_table_schema = 'public'");
     expect(compatHarness.executeQuery.mock.calls[1][0]).toContain("f_table_name = 'roads'");
@@ -122,7 +126,7 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
   it("테이블 입력 중 활성 연결이 바뀌면 제출을 거부합니다.", () => {
     // given
     const view = render(<ModalHost context={{}} />);
-    fireEvent.click(screen.getByRole("button", { name: "Map" }));
+    fireEvent.click(screen.getByRole("button", { name: "지도" }));
     fireEvent.change(screen.getByLabelText("테이블"), { target: { value: "roads" } });
     compatHarness.connection = { connectionId: "another-connection", driver: "postgres", schema: "public" };
     view.rerender(<ModalHost context={{}} />);
@@ -139,7 +143,7 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     compatHarness.connection = { connectionId: "another-connection", driver: "postgres", schema: "public" };
     render(<CompatToolbar {...slotProps} />);
     // when
-    const button = screen.getByRole("button", { name: "Map" }) as HTMLButtonElement;
+    const button = screen.getByRole("button", { name: "지도" }) as HTMLButtonElement;
     // then
     expect(button.disabled).toBe(true);
     expect(screen.getByRole("status").textContent).toContain("연결을 활성화");
@@ -158,10 +162,10 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     // when
     await act(async () => { resolve({ columns: ["extension_schema"], rows: [["public"]] }); });
     // then
-    expect(screen.queryByRole("option", { name: /geom/ })).toBeNull();
+    expect(screen.queryByRole("option")).toBeNull();
     expect(compatHarness.executeQuery).toHaveBeenCalledTimes(1);
     expect(screen.getByRole("alert").textContent).toContain("현재 활성 연결과 다릅니다");
-    expect(screen.getByRole("status").textContent).not.toContain("조회하는 중");
+    expect(count()).not.toContain("불러오는 중");
   });
 
   it.each([
@@ -174,7 +178,7 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     // when
     render(<CompatMapModal schema="city" table="roads" connectionId="roads-connection" />);
     // then
-    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("1개 feature"));
+    await waitFor(() => expect(count()).toBe("1행 중 1개 표시"));
     expect(compatHarness.executeQuery).toHaveBeenCalledTimes(3);
     expect(compatHarness.executeQuery.mock.calls[0][0]).toContain("pg_catalog.pg_extension");
     expect(compatHarness.executeQuery.mock.calls[1][0]).toContain(`FROM ${quoted}.geometry_columns`);
@@ -198,8 +202,8 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     // then
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain(message));
     expect(compatHarness.executeQuery).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("status").textContent).not.toContain("조회하는 중");
-    expect((screen.getByRole("button", { name: "조회" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(count()).not.toContain("불러오는 중");
+    expect((screen.getByRole("button", { name: "다시 조회", hidden: true }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("확장 스키마 조회가 실패하면 public 카탈로그로 재시도하지 않습니다.", async () => {
@@ -210,7 +214,7 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     // then
     await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("extension catalog unavailable"));
     expect(compatHarness.executeQuery).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("option", { name: /geom/ })).toBeNull();
+    expect(screen.queryByRole("option")).toBeNull();
   });
 
   it.each([
@@ -226,7 +230,7 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     compatHarness.connection = { connectionId, driver: "postgres", schema };
     compatHarness.extensionSchema = "current_ext";
     view.rerender(<CompatMapModal schema={schema} table={table} connectionId={connectionId} />);
-    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("1개 feature"));
+    await waitFor(() => expect(count()).toBe("1행 중 1개 표시"));
     // when
     await act(async () => { resolve({ columns: ["extension_schema"], rows: [["stale_ext"]] }); });
     // then
@@ -234,8 +238,8 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     expect(compatHarness.executeQuery.mock.calls[2][0]).toContain('FROM "current_ext".geometry_columns');
     expect(compatHarness.executeQuery.mock.calls[3][0]).toContain(`FROM "${schema}"."${table}" AS "t"`);
     expect(compatHarness.executeQuery.mock.calls[3][0]).toContain('"current_ext".st_transform(');
-    expect(screen.getByRole("option", { name: /geom/ })).not.toBeNull();
-    expect(screen.getByRole("status").textContent).toContain("1개 feature");
+    expect(screen.getAllByRole("option")).toHaveLength(1);
+    expect(count()).toBe("1행 중 1개 표시");
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -247,14 +251,14 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     const view = render(<CompatMapModal schema="public" table="roads" connectionId="roads-connection" />);
     await waitFor(() => expect(compatHarness.executeQuery).toHaveBeenCalledTimes(2));
     view.rerender(<CompatMapModal schema="public" table="parks" connectionId="roads-connection" />);
-    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("1개 feature"));
+    await waitFor(() => expect(count()).toBe("1행 중 1개 표시"));
     // when
     await act(async () => { resolve({ columns: [], rows: [["stale_geom", "geometry", 4326, 2]] }); });
     // then
     expect(compatHarness.executeQuery).toHaveBeenCalledTimes(5);
     expect(compatHarness.executeQuery.mock.calls[4][0]).toContain('FROM "public"."parks" AS "t"');
-    expect(screen.queryByRole("option", { name: /stale_geom/ })).toBeNull();
-    expect(screen.getByRole("status").textContent).toContain("1개 feature");
+    expect(screen.queryByText(/stale_geom/)).toBeNull();
+    expect(count()).toBe("1행 중 1개 표시");
   });
 
   it.each([
@@ -263,23 +267,24 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
   ])("$change 변경 시 이전 열로 새 테이블을 조회하지 않고 선택 상태를 초기화합니다.", async ({ schema, table }) => {
     // given
     const view = render(<CompatMapModal schema="public" table="roads" connectionId="roads-connection" />);
-    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("1개 feature"));
+    await waitFor(() => expect(count()).toBe("1행 중 1개 표시"));
     const map = FakeMap.instances[0];
-    act(() => map.emit("load"));
-    map.clickFeature = { properties: { __compatFeatureId: "compat:1" } };
-    act(() => map.emit("click", { point: [0, 0] }));
-    fireEvent.change(screen.getByLabelText("SRID 0 행의 원본 SRID"), { target: { value: "3857" } });
+    map.clickFeature = { properties: { layer_id: "table", feature_id: "compat:1" } };
+    act(() => map.emit("click", { point: { x: 0, y: 0 } }));
+    const picked = screen.getByRole("region", { name: "선택한 항목" }).textContent;
+    fireEvent.change(screen.getByLabelText("좌표계(SRID)"), { target: { value: "3857" } });
     compatHarness.executeQuery.mockReturnValueOnce(new Promise<QueryResult>(() => {}));
     // when
     view.rerender(<CompatMapModal schema={schema} table={table} connectionId="roads-connection" />);
     // then
     expect(compatHarness.executeQuery).toHaveBeenCalledTimes(4);
     expect(compatHarness.executeQuery.mock.calls[3][0]).toContain("pg_catalog.pg_extension");
-    expect(screen.queryByRole("option", { name: /geom/ })).toBeNull();
-    expect((screen.getByLabelText("SRID 0 행의 원본 SRID") as HTMLInputElement).value).toBe("");
-    expect(screen.getByRole("region", { name: "선택한 feature 속성" }).textContent).toContain("지도에서 feature를 선택하세요");
-    expect((screen.getByRole("button", { name: "GeoJSON 다운로드" }) as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByRole("button", { name: "조회" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.queryByRole("option")).toBeNull();
+    expect((screen.getByLabelText("좌표계(SRID)") as HTMLInputElement).value).toBe("");
+    expect(picked).toContain("label");
+    expect(screen.queryByRole("region", { name: "선택한 항목" })).toBeNull();
+    expect((screen.getByRole("button", { name: "내보내기" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "다시 조회", hidden: true }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("연결 변경 뒤 늦은 테이블 응답을 버리고 조회 중 상태를 해제합니다.", async () => {
@@ -295,10 +300,10 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
     await act(async () => { resolve({ columns: [], rows: [[JSON.stringify({ type: "Point", coordinates: [1, 2] }), 4326, { label: "stale" }]] }); });
     // then
     expect(compatHarness.executeQuery).toHaveBeenCalledTimes(3);
-    expect(screen.getByRole("status").textContent).toContain("0개 feature");
-    expect(screen.getByRole("status").textContent).not.toContain("조회하는 중");
+    expect(count()).toBe("");
+    expect(count()).not.toContain("불러오는 중");
     expect(screen.getByRole("alert").textContent).toContain("현재 활성 연결과 다릅니다");
-    expect((screen.getByRole("button", { name: "GeoJSON 다운로드" }) as HTMLButtonElement).disabled).toBe(true);
+    expect((screen.getByRole("button", { name: "내보내기" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("SRID 0 행에 양의 SRID를 입력하면 조건부 설정 후 새로 표시합니다.", async () => {
@@ -310,12 +315,12 @@ describe("기본 PostgreSQL 지도 호환 UI", () => {
       return { columns: [], rows: [[null, 0, { label: "zero" }]] };
     });
     render(<CompatMapModal schema="public" table="roads" connectionId="roads-connection" />);
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("카탈로그 SRID가 0 또는 unknown"));
-    fireEvent.change(screen.getByLabelText("SRID 0 행의 원본 SRID"), { target: { value: "4326" } });
+    await waitFor(() => expect(screen.getByText("좌표계(SRID)를 선택해 주세요.")).not.toBeNull());
+    fireEvent.change(screen.getByLabelText("좌표계(SRID)"), { target: { value: "4326" } });
     // when
-    fireEvent.click(screen.getByRole("button", { name: "조회" }));
+    fireEvent.click(screen.getByRole("button", { name: "지도에 표시" }));
     // then
-    await waitFor(() => expect(screen.getByRole("status").textContent).toContain("1개 feature"));
+    await waitFor(() => expect(count()).toBe("1행 중 1개 표시"));
     expect(compatHarness.executeQuery).toHaveBeenCalledTimes(3);
     expect(compatHarness.executeQuery.mock.calls[2][0]).toContain('WHEN "public".st_srid("t"."geom"::"public".geometry) = 0 THEN "public".st_setsrid');
   });

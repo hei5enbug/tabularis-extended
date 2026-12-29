@@ -3272,6 +3272,8 @@
       "showRow": "Mostrar la fila {{row}} en la cuadrícula",
       "moreRows": "y {{count}} filas más",
       "emptyNoRowsTitle": "No hay filas que representar",
+      "emptySpatialTitle": "Este resultado tiene una columna espacial",
+      "emptySpatialHint": "Sus formas se pueden ver en el mapa espacial del plugin Spatial.",
       "emptyNoColumnsTitle": "No hay columnas de latitud y longitud",
       "emptyNoColumnsHint": "El mapa necesita dos columnas numéricas: una de latitud y otra de longitud.",
       "emptyMaskedTitle": "Las columnas de coordenadas están enmascaradas",

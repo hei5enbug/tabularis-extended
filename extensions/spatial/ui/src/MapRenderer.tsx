@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import { usePluginModal, usePluginService, usePluginToast, usePluginTranslation, type PluginMapApplyRequest } from "@tabularis/plugin-api";
 import { MapModal } from "./MapModal";
 import { failure, MapSession, parseApply } from "./session";
-import { errorText } from "./service";
+import { describeFailure } from "./messages";
 
 export function MapRenderer({ pluginId }: { pluginId: string }) {
   const service = usePluginService();
@@ -52,9 +52,9 @@ export function MapRenderer({ pluginId }: { pluginId: string }) {
           return promise;
         }
         return current.current!.apply(request, map);
-      } catch (error) { if (active) void services.current.toast.showError(errorText(error)); return failure(request); }
+      } catch (error) { if (active) void services.current.toast.showError(describeFailure(error).text); return failure(request); }
     };
-    void service.subscribeMap(handler).then(cleanup => { if (active) unsubscribe = cleanup; else cleanup(); }).catch(error => { if (active) void services.current.toast.showError(errorText(error)); });
+    void service.subscribeMap(handler).then(cleanup => { if (active) unsubscribe = cleanup; else cleanup(); }).catch(error => { if (active) void services.current.toast.showError(describeFailure(error).text); });
     return () => {
       active = false;
       unsubscribe?.();

@@ -3202,6 +3202,8 @@
       "showRow": "Afficher la ligne {{row}} dans la grille",
       "moreRows": "et {{count}} lignes de plus",
       "emptyNoRowsTitle": "Aucune ligne à placer",
+      "emptySpatialTitle": "Ce résultat contient une colonne spatiale",
+      "emptySpatialHint": "Ses formes peuvent être affichées sur la carte spatiale du plugin Spatial.",
       "emptyNoColumnsTitle": "Aucune colonne de latitude et de longitude",
       "emptyNoColumnsHint": "La carte a besoin de deux colonnes numériques : une pour la latitude et une pour la longitude.",
       "emptyMaskedTitle": "Les colonnes de coordonnées sont masquées",

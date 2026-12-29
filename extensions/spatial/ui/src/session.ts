@@ -4,9 +4,9 @@ import { parseMap, safeInteger, SpatialUiError, object, type MapState } from "./
 export function failure(request: PluginMapApplyRequest): PluginMapApplyAck { return { state_version: request.state_version, rendered_version: null, generation: request.generation, gui_applied: false }; }
 export function parseApply(request: PluginMapApplyRequest): { action: "open" | "update" | "close"; map: MapState } {
   const state = object(request.state);
-  if (!safeInteger(request.state_version) || !safeInteger(request.generation) || !["open", "update", "close"].includes(String(state.action))) throw new SpatialUiError("INVALID_ARGUMENT", "지도 apply 요청이 유효하지 않습니다.");
+  if (!safeInteger(request.state_version) || !safeInteger(request.generation) || !["open", "update", "close"].includes(String(state.action))) throw new SpatialUiError("INVALID_ARGUMENT", "지도 표시 요청을 읽지 못했습니다.");
   const map = parseMap(state.map);
-  if (request.map_id !== map.map_id || request.state_version !== map.version) throw new SpatialUiError("INVALID_ARGUMENT", "지도 apply version이 일치하지 않습니다.");
+  if (request.map_id !== map.map_id || request.state_version !== map.version) throw new SpatialUiError("INVALID_ARGUMENT", "지도 표시 요청의 버전이 맞지 않습니다.");
   return { action: state.action as "open" | "update" | "close", map };
 }
 export interface RenderState { map: MapState; generation: number; serial: number }

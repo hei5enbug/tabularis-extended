@@ -3190,6 +3190,8 @@
       "showRow": "Mostra la riga {{row}} nella griglia",
       "moreRows": "e altre {{count}} righe",
       "emptyNoRowsTitle": "Nessuna riga da tracciare",
+      "emptySpatialTitle": "Questo risultato contiene una colonna spaziale",
+      "emptySpatialHint": "Le sue forme si possono vedere nella mappa spaziale del plugin Spatial.",
       "emptyNoColumnsTitle": "Nessuna colonna di latitudine e longitudine",
       "emptyNoColumnsHint": "La mappa richiede due colonne numeriche: una per la latitudine e una per la longitudine.",
       "emptyMaskedTitle": "Le colonne delle coordinate sono mascherate",

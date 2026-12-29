@@ -3156,6 +3156,8 @@
       "showRow": "Tampilkan baris {{row}} di grid",
       "moreRows": "dan {{count}} baris lainnya",
       "emptyNoRowsTitle": "Tidak ada baris untuk digambar",
+      "emptySpatialTitle": "Hasil ini memiliki kolom spasial",
+      "emptySpatialHint": "Bentuknya dapat dilihat di peta spasial plugin Spatial.",
       "emptyNoColumnsTitle": "Tidak ada kolom lintang dan bujur",
       "emptyNoColumnsHint": "Peta memerlukan dua kolom numerik: satu untuk lintang dan satu untuk bujur.",
       "emptyMaskedTitle": "Kolom koordinat disamarkan",

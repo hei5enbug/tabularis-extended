@@ -101,12 +101,13 @@ export function useConnectionCatalogue(enabled = true): ConnectionCatalogue {
         // Locally-installed plugin drivers the registry doesn't list (e.g.
         // `just dev-install`ed, not yet published). Without this they load and
         // show as enabled but are unreachable in the connection picker. Registry
-        // entries win on engine collision (they carry downloads/verified/updates).
-        const registryEngines = new Set(registryDrivers.map((d) => d.engine));
+        // entries win on id collision (they carry downloads/verified/updates);
+        // another driver of the same engine joins its group.
+        const registrySlugs = new Set(registryDrivers.map((d) => d.slug));
         const localDrivers = registered
             .filter((d) => d.is_builtin !== true)
             .map(localPluginToCatalogueDriver)
-            .filter((d) => !registryEngines.has(d.engine));
+            .filter((d) => !registrySlugs.has(d.slug));
         return groupByEngine([...builtinDrivers, ...registryDrivers, ...localDrivers]);
     }, [registered, registry]);
 

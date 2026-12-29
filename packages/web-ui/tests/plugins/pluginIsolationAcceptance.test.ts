@@ -23,10 +23,11 @@ describe('plugin isolation acceptance contract', () => {
         expect(csp).not.toBeNull();
         expect(csp).toMatchObject({
             'default-src': "'self'",
-            'script-src': "'self'",
+            'script-src': "'self' blob:",
+            'style-src': "'self' 'unsafe-inline' blob:",
             'worker-src': "'self' blob:",
             'connect-src':
-                'ipc: http://ipc.localhost https://raw.githubusercontent.com https://oauth2.googleapis.com',
+                'ipc: http://ipc.localhost https://raw.githubusercontent.com https://oauth2.googleapis.com https://tiles.maps.eox.at https://tiles.openfreemap.org',
             'img-src': expect.stringContaining('https:'),
             'frame-src': 'tabularis-plugin: http://tabularis-plugin.localhost',
             'object-src': "'none'",

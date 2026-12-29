@@ -3128,6 +3128,8 @@
       "showRow": "Zeile {{row}} im Raster anzeigen",
       "moreRows": "und {{count}} weitere Zeilen",
       "emptyNoRowsTitle": "Keine Zeilen zum Darstellen",
+      "emptySpatialTitle": "Dieses Ergebnis enthält eine Geometriespalte",
+      "emptySpatialHint": "Die Geometrien lassen sich in der räumlichen Karte der Erweiterung Spatial anzeigen.",
       "emptyNoColumnsTitle": "Keine Spalten für Breiten- und Längengrad",
       "emptyNoColumnsHint": "Die Karte braucht zwei numerische Spalten: eine für den Breitengrad und eine für den Längengrad.",
       "emptyMaskedTitle": "Koordinatenspalten sind maskiert",

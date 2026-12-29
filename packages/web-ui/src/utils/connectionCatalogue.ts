@@ -236,7 +236,8 @@ export function filterCatalogue(groups: EngineGroup[], f: CatalogueFilter): Engi
         if (
             term &&
             !g.displayName.toLowerCase().includes(term) &&
-            !g.engine.toLowerCase().includes(term)
+            !g.engine.toLowerCase().includes(term) &&
+            !g.drivers.some((d) => d.name.toLowerCase().includes(term))
         ) {
             return false;
         }

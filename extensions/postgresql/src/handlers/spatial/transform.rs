@@ -2,7 +2,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_postgres::Client;
 
-use super::{catalog::Catalog, ewkb::SpatialValue, types::positions, SpatialError};
+use super::{
+    catalog::Catalog,
+    ewkb::SpatialValue,
+    projection::{project, project_batch, Projection},
+    types::positions,
+    SpatialError,
+};
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,13 +70,19 @@ pub async fn transform_values(
             "Transform batches cannot exceed 128 values",
         ));
     }
+    let borrowed: Vec<_> = input.values.iter().map(Option::as_ref).collect();
+    let projections = project_batch(client, catalog, &borrowed, input.source_srid).await?;
     let mut geometries = Vec::with_capacity(input.values.len());
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let mut bytes = 0usize;
     let mut coordinates = 0usize;
-    for (index, value) in input.values.iter().enumerate() {
-        if input.skip_invalid {
+    for (index, (value, projection)) in input.values.iter().zip(projections).enumerate() {
+        let guarded = input.skip_invalid
+            && value.as_ref().is_some_and(|value| {
+                needs_database(value, projection.as_ref(), input.longitude_mode)
+            });
+        if guarded {
             client
                 .batch_execute("SAVEPOINT spatial_transform")
                 .await
@@ -85,6 +97,7 @@ pub async fn transform_values(
                     value,
                     input.source_srid,
                     input.longitude_mode,
+                    projection,
                 )
                 .await
             }
@@ -112,7 +125,7 @@ pub async fn transform_values(
         });
         match result {
             Ok(geometry) => {
-                if input.skip_invalid {
+                if guarded {
                     client
                         .batch_execute("RELEASE SAVEPOINT spatial_transform")
                         .await
@@ -132,8 +145,14 @@ pub async fn transform_values(
                         "UNSUPPORTED_TYPE" | "INVALID_GEOMETRY" | "FEATURE_TOO_LARGE"
                     ) =>
             {
-                client.batch_execute("ROLLBACK TO SAVEPOINT spatial_transform; RELEASE SAVEPOINT spatial_transform")
-                    .await.map_err(SpatialError::database)?;
+                if guarded {
+                    client
+                        .batch_execute(
+                            "ROLLBACK TO SAVEPOINT spatial_transform; RELEASE SAVEPOINT spatial_transform",
+                        )
+                        .await
+                        .map_err(SpatialError::database)?;
+                }
                 errors
                     .push(json!({ "index": index, "code": error.code, "message": error.message }));
                 geometries.push(Value::Null);
@@ -156,94 +175,55 @@ pub async fn transform_values(
     Ok(result)
 }
 
+pub fn needs_database(
+    value: &SpatialValue,
+    projection: Option<&Projection>,
+    mode: LongitudeMode,
+) -> bool {
+    projection.is_none_or(|projection| needs_normalization(value, &projection.geometry, mode))
+}
+
+fn needs_normalization(value: &SpatialValue, geometry: &Value, mode: LongitudeMode) -> bool {
+    (value.native_type == "geography" || mode == LongitudeMode::Shortest)
+        && !is_point_in_range(geometry)
+}
+
+fn is_point_in_range(geometry: &Value) -> bool {
+    geometry["type"] == "Point"
+        && geometry["coordinates"][0]
+            .as_f64()
+            .is_some_and(|longitude| longitude.abs() < 180.0)
+}
+
 pub async fn transform_one(
     client: &Client,
     catalog: &Catalog,
     value: &SpatialValue,
     source: Option<i32>,
     mode: LongitudeMode,
+    projection: Option<Projection>,
 ) -> Result<Value, SpatialError> {
-    if value.value.len() > 12 * 1024 * 1024 {
-        return Err(SpatialError::new(
-            "FEATURE_TOO_LARGE",
-            "EWKB exceeds the input limit",
-        ));
-    }
-    let (bytes, info) = value.bytes()?;
-    if info.positions > 100_000 || bytes.len() > 8 * 1024 * 1024 {
-        return Err(SpatialError::new(
-            "FEATURE_TOO_LARGE",
-            "EWKB exceeds the page limit",
-        ));
-    }
-    let source = validate_source(value, source)?;
-    let f = |name| catalog.function(name);
-    let decoded = format!("{}($1::bytea)", f("st_geomfromewkb"));
-    let g = format!(
-        "CASE WHEN {}({decoded})=0 THEN {}({decoded},$2::integer) ELSE {decoded} END",
-        f("st_srid"),
-        f("st_setsrid")
-    );
-    let geography = value.native_type == "geography";
-    let type_name = format!(
-        "{}.geography",
-        crate::utils::identifiers::quote_identifier(&catalog.schema)
-    );
-    let display = if geography {
-        format!(
-            "{}({}(({}(g))::{} ,100000.0)::{}.geometry,4326)",
-            f("st_transform"),
-            f("st_segmentize"),
-            f("st_force2d"),
-            type_name,
-            crate::utils::identifiers::quote_identifier(&catalog.schema)
-        )
-    } else {
-        format!("{}({}(g),4326)", f("st_transform"), f("st_force2d"))
+    let projection = match projection {
+        Some(projection) => projection,
+        None => project(client, catalog, value, source).await?,
     };
-    let polar = if geography {
-        format!(
-            "CASE WHEN {}(g) IN ('ST_Polygon','ST_MultiPolygon') THEN \
-            {}(g::{type_name}) >= 255032810862044.0 OR \
-            {}(g::{type_name},{}({}(0,90),4326)::{type_name}) OR \
-            {}(g::{type_name},{}({}(0,-90),4326)::{type_name}) ELSE false END",
-            f("st_geometrytype"),
-            f("st_area"),
-            f("st_intersects"),
-            f("st_setsrid"),
-            f("st_makepoint"),
-            f("st_intersects"),
-            f("st_setsrid"),
-            f("st_makepoint")
-        )
-    } else {
-        "false".into()
-    };
-    let sql = format!("WITH original AS (SELECT {g} AS g), display AS \
-        (SELECT {}({display}) AS d,{}(g) AS valid,{polar} AS polar FROM original), oriented AS \
-        (SELECT CASE WHEN {}(d) IN ('ST_Polygon','ST_MultiPolygon') THEN {}(d) ELSE d END AS d,valid,polar FROM display) \
-        SELECT valid,polar,{}(d,15,0)::jsonb,{}(d) FROM oriented",
-        f("st_force2d"),f("st_isvalid"),f("st_geometrytype"),f("st_forcepolygonccw"),f("st_asgeojson"),f("st_asewkb"));
-    let row = client
-        .query_one(&sql, &[&bytes, &source])
-        .await
-        .map_err(SpatialError::database)?;
-    if row.get::<_, bool>(1) {
+    if projection.polar {
         return Err(SpatialError::unsupported(
             "Hemisphere and polar geography polygons cannot be displayed",
         ));
     }
-    if !row.get::<_, bool>(0) {
+    if !projection.valid {
         return Err(SpatialError::geometry(
             "Invalid geometry; no automatic repair was applied",
         ));
     }
-    let mut geometry: Value = row.get(2);
+    let mut geometry = projection.geometry;
     orient_polygons(&mut geometry);
-    if !geography && mode == LongitudeMode::Preserve {
+    if !needs_normalization(value, &geometry, mode) {
         return Ok(geometry);
     }
-    let display_bytes: Vec<u8> = row.get(3);
+    let f = |name| catalog.function(name);
+    let display_bytes = projection.display;
     let sql = format!(
         "SELECT ({}({}($1::bytea))).geom AS g",
         f("st_dump"),

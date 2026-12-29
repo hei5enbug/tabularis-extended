@@ -3,6 +3,22 @@
 이 문서는 monorepo의 `extensions/spatial`에서 직접 실행한 검사와 실행하지 않은 검사를 구분합니다.
 `native`는 해당 OS에서 실제 실행했다는 뜻이고, `synthetic`은 대체 서버·드라이버 또는 플랫폼 입력을 사용했다는 뜻입니다.
 
+## 지도 화면 개편에서 확인한 것
+
+2026-12-29 macOS ARM64에서 실행했습니다. 실제 앱은 격리한 프로필과 임시 PostGIS로 띄운 debug 빌드입니다.
+
+| 검사 | 결과 |
+|---|---|
+| `pnpm test:ui`, `pnpm typecheck:ui` | 12개 파일, 175개 통과. 타입 오류 없음 |
+| `node tests/integration/wkwebview/run.mjs` | 22개 확인 항목 통과, 외부 요청 0건 |
+| `node --test tests/install/*.test.mjs` | 모두 통과 |
+| `extensions/postgresql`의 `spatial_live` | PostgreSQL 16(PostGIS 3.4)과 17(PostGIS 3.5)에서 82개 통과 |
+| 호스트의 `service_spatial` | 92개 통과. 실제 PostGIS 검사 `live` 5개와 `export_live` 1개 통과 |
+| 실제 앱 GUI | 배경지도 4종, 밝은 테마와 어두운 테마, 좌표계 선택, 레이어 추가, 저장과 다시 열기 |
+
+호스트의 `pg18` 검사는 PostgreSQL 16 fixture로 실행했으므로 PostgreSQL 18에서 확인한 결과가 아닙니다.
+호스트 0.26에서 쓰는 기본 도구 모음은 실제 앱으로 확인하지 않았습니다.
+
 ## monorepo 전환에서 확인한 것
 
 2026-10-21 macOS ARM64에서 Node `24.21.0`, pnpm `10.30.3`, Rust `1.96.0`으로 실행했습니다.

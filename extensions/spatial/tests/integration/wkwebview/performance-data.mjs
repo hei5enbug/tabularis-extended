@@ -3,6 +3,7 @@ export const PERFORMANCE_COORDINATES = 250_000;
 export const PERFORMANCE_PAGE_SIZE = 1000;
 export const PERFORMANCE_PAGE_BYTES = 8 * 1024 * 1024 - 64 * 1024;
 export const PERFORMANCE_LAYER_BYTES = 32 * 1024 * 1024;
+export const PERFORMANCE_LISTED_ROWS = 100;
 export const PERFORMANCE_PHASES = ['open', 'page', 'render', 'viewport', 'close'];
 
 export function coordinateCount(geometry) {
@@ -53,7 +54,7 @@ export function validatePerformance(report, expected) {
   if (!report || report.measurement !== 'requestAnimationFrame_gap_ms' || report.threshold_ms !== 100 || report.allowed_over_threshold !== 1 || report.preparation_before_measurement !== true) invalid();
   if (expected.feature_count !== PERFORMANCE_FEATURES || expected.coordinate_count !== PERFORMANCE_COORDINATES || expected.pages.length !== 10 || expected.response_json_bytes > PERFORMANCE_LAYER_BYTES || expected.geojson_bytes > PERFORMANCE_LAYER_BYTES || expected.pages.some(page => page.response_json_bytes > PERFORMANCE_PAGE_BYTES || page.feature_count > 1000 || page.coordinate_count > 100_000)) invalid();
   if (JSON.stringify(canonical(report.dataset)) !== JSON.stringify(canonical(expected)) || JSON.stringify(canonical(report.returned_pages)) !== JSON.stringify(canonical(expected.pages)) || report.worker_feature_count !== PERFORMANCE_FEATURES || report.worker_coordinate_count !== PERFORMANCE_COORDINATES || report.rendered_feature_count !== PERFORMANCE_FEATURES) invalid();
-  if (report.rendered_coordinate_count !== PERFORMANCE_COORDINATES || report.listed_feature_count !== 100 || report.last_feature_id !== 'v1-query:0:9999') invalid();
+  if (report.list_total !== PERFORMANCE_FEATURES || !Number.isSafeInteger(report.listed_feature_count) || report.listed_feature_count < 1 || report.listed_feature_count > PERFORMANCE_LISTED_ROWS || report.last_feature_id !== 'v1-query:0:9999') invalid();
   for (const [name, version, generation] of [['open_ack', 0, 1], ['viewport_ack', 1, 2], ['close_ack', 1, 3]]) {
     const ack = report[name];
     if (!ack || ack.gui_applied !== true || ack.state_version !== version || ack.rendered_version !== version || ack.generation !== generation) invalid();

@@ -166,32 +166,90 @@ fn 마지막_동기_게시_직전_취소는_파일과_세대를_바꾸지_않는
         before
     );
 }
-fn map_count_limit(directory: &Directory, store: &MapStore) -> ErrorCode {
-    for _ in 0..128 {
-        create(directory, store, "fixture");
-    }
-    let input = request(Operation::MapCreate, None, None, json!({"name":"overflow"}));
+fn save(directory: &Directory, store: &MapStore, id: &str) {
+    let observed = store.get(id, &caller()).unwrap();
+    let input = request(
+        Operation::MapSave,
+        Some(id),
+        Some(observed.map.version),
+        json!({}),
+    );
     store
+        .mutate(
+            &input,
+            &caller(),
+            &observed,
+            MapChange::Save,
+            &lease(directory, &input),
+        )
+        .unwrap();
+}
+fn small_store(directory: &Directory, maps: usize) -> MapStore {
+    MapStore::with_limits(
+        &directory.0,
+        MapStoreLimits {
+            maps,
+            ..Default::default()
+        },
+    )
+    .unwrap()
+}
+fn map_ids(store: &MapStore) -> Vec<String> {
+    let mut ids: Vec<_> = store
+        .list(&caller())
+        .unwrap()
+        .into_iter()
+        .map(|stored| stored.map.map_id)
+        .collect();
+    ids.sort();
+    ids
+}
+#[test]
+fn 저장한_지도로_가득_차면_새_지도를_거부하고_아무것도_지우지_않는다() {
+    // given
+    let directory = Directory::new();
+    let store = small_store(&directory, 2);
+    let mut saved = vec![
+        create(&directory, &store, "first"),
+        create(&directory, &store, "second"),
+    ];
+    for id in &saved {
+        save(&directory, &store, id);
+    }
+    saved.sort();
+    let input = request(Operation::MapCreate, None, None, json!({"name":"third"}));
+    // when
+    let actual = store
         .create(
             &input,
             &caller(),
-            MapState::new(uuid::Uuid::new_v4().to_string(), "overflow").unwrap(),
-            &lease(directory, &input),
+            MapState::new(uuid::Uuid::new_v4().to_string(), "third").unwrap(),
+            &lease(&directory, &input),
         )
         .err()
         .unwrap()
-        .code
-}
-#[test]
-fn 지도_개수는_프로필_전체에서_백이십팔개로_제한한다() {
-    // given
-    let directory = Directory::new();
-    let store = MapStore::new(&directory.0).unwrap();
-    // when
-    let actual = map_count_limit(&directory, &store);
+        .code;
     // then
     assert_eq!(actual, ErrorCode::ResourceLimit);
-    assert_eq!(store.list(&caller()).unwrap().len(), 128);
+    assert_eq!(map_ids(&store), saved);
+}
+#[test]
+fn 가득_차면_저장한_적_없는_가장_오래된_지도만_비운다() {
+    // given
+    let directory = Directory::new();
+    let store = small_store(&directory, 3);
+    let saved = create(&directory, &store, "saved");
+    save(&directory, &store, &saved);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    create(&directory, &store, "oldest");
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let recent = create(&directory, &store, "recent");
+    // when
+    let added = create(&directory, &store, "added");
+    // then
+    let mut expected = vec![saved, recent, added];
+    expected.sort();
+    assert_eq!(map_ids(&store), expected);
 }
 fn layer_limit(directory: &Directory, store: &MapStore, id: &str) -> ErrorCode {
     for version in 0..33 {

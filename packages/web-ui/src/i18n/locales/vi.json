@@ -3157,6 +3157,8 @@
       "showRow": "Hiện hàng {{row}} trong lưới",
       "moreRows": "và {{count}} hàng nữa",
       "emptyNoRowsTitle": "Không có hàng để vẽ",
+      "emptySpatialTitle": "Kết quả này có cột không gian",
+      "emptySpatialHint": "Có thể xem các hình trên bản đồ không gian của plugin Spatial.",
       "emptyNoColumnsTitle": "Không có cột vĩ độ và kinh độ",
       "emptyNoColumnsHint": "Bản đồ cần hai cột số: một cho vĩ độ và một cho kinh độ.",
       "emptyMaskedTitle": "Các cột tọa độ đã bị che",

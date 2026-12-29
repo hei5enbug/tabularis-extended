@@ -282,6 +282,33 @@ describe('connectionCatalogue', () => {
             ).toHaveLength(1);
         });
 
+        it('matches search against the name of any driver in a shared engine', () => {
+            // given
+            const shared = groupByEngine([
+                toCatalogueDriver(
+                    registryPlugin({id: 'postgresql', name: 'PostgreSQL', engine: 'postgresql'}),
+                ),
+                toCatalogueDriver(
+                    registryPlugin({
+                        id: 'postgresql-plus',
+                        name: 'PostgreSQL Plus',
+                        engine: 'postgresql',
+                    }),
+                ),
+            ]);
+
+            // when
+            const found = filterCatalogue(shared, {
+                search: 'PostgreSQL Plus',
+                paradigms: [],
+                verifiedOnly: false,
+                installedOnly: false,
+            });
+
+            // then
+            expect(found.map((g) => g.engine)).toEqual(['postgresql']);
+        });
+
         it('filters by paradigm (OR)', () => {
             const r = filterCatalogue(groups(), {
                 search: '',
