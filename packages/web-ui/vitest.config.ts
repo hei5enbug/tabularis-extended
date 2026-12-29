@@ -20,6 +20,8 @@ export default defineConfig({
     test: {
         globals: true,
         environment: 'jsdom',
+        // Above the wait limit in tests/setup.ts, so a failed wait reports its own error.
+        testTimeout: 30_000,
         setupFiles: ['./packages/web-ui/tests/setup.ts'],
         // Packaging fixtures run with node:test through pnpm web:packaging.
         exclude: [...configDefaults.exclude, 'tests/web/verify-linux-web-package.test.mjs'],

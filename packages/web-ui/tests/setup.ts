@@ -1,9 +1,13 @@
 /// <reference types="vitest/jsdom" />
 import '@testing-library/jest-dom/vitest';
-import {cleanup} from '@testing-library/react';
+import {cleanup, configure} from '@testing-library/react';
 import {afterEach} from 'vitest';
 import {vi} from 'vitest';
 import {UI_STATE_CACHE_KEY, uiStateStore} from '@/utils/uiStateStore';
+
+// The default 1 s is too short for the large modals on the standard GitHub
+// runners this fork uses. A passing wait still returns at once.
+configure({asyncUtilTimeout: 10_000});
 
 class MockResizeObserver implements ResizeObserver {
     constructor(_callback: ResizeObserverCallback) {}
