@@ -542,6 +542,7 @@ async fn enabling_the_installed_plugin_lets_the_waiting_connections_move() {
 /// Whether starting with one connection on `driver` contacts the registry,
 /// with a verified PostgreSQL Plus package that either runs or failed to load.
 async fn asks_the_registry(driver: &str, plus_runs: bool) -> bool {
+    let _plus_id = crate::driver_remap::PLUS_DRIVER_IDS.lock().await;
     let _guard = crate::drivers::registry::REGISTRY_TEST_LOCK.lock().await;
     let registry = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     registry.set_nonblocking(true).unwrap();

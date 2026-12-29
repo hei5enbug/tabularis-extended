@@ -4,6 +4,7 @@
 
 use super::tests::{approve_waiting, Harness};
 use super::*;
+use crate::driver_remap::PLUS_DRIVER_IDS;
 use crate::drivers::driver_trait::{PluginManifest, ServiceRpcMethod, SqlDialect};
 use crate::services::contracts::JobStatus;
 use crate::services::history::HistoryQuery;
@@ -570,8 +571,6 @@ async fn 서비스가_다루지_않는_개체의_설명은_있는_종류여도_�
         .iter()
         .all(|call| call.0 != ServiceRpcMethod::Catalog));
 }
-
-static PLUS_DRIVER_IDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn postgresql_plus() -> Harness {
     Harness::with_manifest(|manifest| {

@@ -10,6 +10,11 @@ use std::collections::HashMap;
 use std::path::{Component, Path};
 
 pub const POSTGRESQL_PLUS: &str = "postgresql-plus";
+
+/// Serializes the tests that register a driver under a real Plus id, which the
+/// whole test process shares. Take it before `REGISTRY_TEST_LOCK`.
+#[cfg(test)]
+pub(crate) static PLUS_DRIVER_IDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub const SQLSERVER_PLUS: &str = "sqlserver-plus";
 
 const ENTRA_MODE: &str = "entra_user";
