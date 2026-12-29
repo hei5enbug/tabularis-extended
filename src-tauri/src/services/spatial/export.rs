@@ -20,15 +20,39 @@ use crate::{
     },
 };
 use async_trait::async_trait;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Weak},
 };
 use tabularis_spatial_core::{FeaturePage, LayerSource};
 
 const OPERATIONS: &[Operation] = &[Operation::SpatialExport];
 const MAX_EXPORT_PAGES: usize = 10_000;
+
+fn named_properties(mut properties: Map<String, Value>) -> ServiceResult<Map<String, Value>> {
+    let Some(Value::Array(columns)) = properties.remove("columns") else {
+        return Err(failure(ErrorCode::InvalidArgument));
+    };
+    let names = columns
+        .iter()
+        .map(|column| column["name"].as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| failure(ErrorCode::InvalidArgument))?;
+    let original: HashSet<&String> = names.iter().collect();
+    let mut repeats: HashMap<&String, usize> = HashMap::new();
+    let mut named = Map::new();
+    for (name, mut column) in names.iter().zip(columns) {
+        let mut key = name.clone();
+        while named.contains_key(&key) || (key != *name && original.contains(&key)) {
+            let repeat = repeats.entry(name).or_insert(1);
+            *repeat += 1;
+            key = format!("{name}_{repeat}");
+        }
+        named.insert(key, column["value"].take());
+    }
+    Ok(named)
+}
 
 pub struct SpatialExportDomain {
     runtime: Weak<ServiceRuntime>,
@@ -123,12 +147,15 @@ impl SpatialExportDomain {
         for _ in 0..MAX_EXPORT_PAGES {
             self.data.revalidate(execution).await?;
             Self::snapshot(execution, source, binding)?;
-            let built =
+            let mut built =
                 query_result::build(&self.data, execution, source, binding, 1000, prior).await?;
             self.data.revalidate(execution).await?;
             Self::snapshot(execution, source, binding)?;
             if built.page.page.has_more != built.state.is_some() {
                 return Err(failure(ErrorCode::InvalidArgument));
+            }
+            for feature in &mut built.page.features {
+                feature.properties = named_properties(std::mem::take(&mut feature.properties))?;
             }
             if !self.emit(execution, stream, &built.page)? || !built.page.page.has_more {
                 return Ok(());

@@ -215,8 +215,8 @@ async fn pg18의_명시_export는_일만행과_삼십이_mib를_넘고_원본_sq
         format!("{}:1:0", actual.original_id)
     );
     assert_eq!(
-        actual.query_collection["features"][0]["properties"]["columns"][1],
-        json!({"name":"duplicate","index":1,"value":"old"})
+        actual.query_collection["features"][0]["properties"]["duplicate_2"],
+        json!("old")
     );
     assert!(actual
         .query

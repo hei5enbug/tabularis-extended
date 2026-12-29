@@ -344,14 +344,39 @@ async fn 중복_열과_다중_결과와_null_empty를_원본_sql없이_그대로
         Value::Null
     );
     assert_eq!(
-        published(&h.factory)["features"][0]["properties"]["columns"][1],
-        json!({"name":"duplicate","index":1,"value":"old"})
+        published(&h.factory)["features"][0]["properties"],
+        json!({"duplicate":spatial::value(),"duplicate_2":"old"})
     );
     assert_eq!(
         published(&h.factory)["features"][0]["id"],
         format!("{id}:1:0")
     );
     assert_eq!(h.spatial.base.driver.0.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn 쿼리_결과의_열은_이름별_속성으로_내보내고_기존_이름과_겹치지_않는다() {
+    // given
+    let h = Harness::new();
+    let mut columns = spatial::columns();
+    columns.push(json!({"name":"duplicate_2","column_index":2,"native_type":"int4"}));
+    columns.push(json!({"name":"역 이름","column_index":3,"native_type":"text"}));
+    let id = snapshot_with_columns(
+        &h,
+        columns,
+        vec![json!([spatial::value(), "second", 7, null])],
+        Default::default(),
+        vec![],
+    );
+    let input = export(support::query_source(&id), None);
+    // when
+    let actual = h.call(&input).await;
+    // then
+    assert!(actual.error.is_none());
+    assert_eq!(
+        published(&h.factory)["features"][0]["properties"],
+        json!({"duplicate":spatial::value(),"duplicate_3":"second","duplicate_2":7,"역 이름":null})
+    );
 }
 
 #[tokio::test]
